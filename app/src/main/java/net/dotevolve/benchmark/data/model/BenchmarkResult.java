@@ -59,6 +59,7 @@ public class BenchmarkResult implements Serializable {
     private String runType = "full";
     private int synced = 0;
     private String remoteId;
+    private int authFailureCount = 0;
     
     // Constructors
     public BenchmarkResult() {}
@@ -266,6 +267,9 @@ public class BenchmarkResult implements Serializable {
     
     public String getRemoteId() { return remoteId; }
     public void setRemoteId(String remoteId) { this.remoteId = remoteId; }
+
+    public int getAuthFailureCount() { return authFailureCount; }
+    public void setAuthFailureCount(int authFailureCount) { this.authFailureCount = authFailureCount; }
     
     @NonNull
     @Override

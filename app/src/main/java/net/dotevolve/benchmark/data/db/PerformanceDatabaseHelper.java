@@ -25,7 +25,7 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
     
     private static final String TAG = "PerformanceDB";
     private static final String DATABASE_NAME = "benchmark_performance.db";
-    private static final int DATABASE_VERSION = 6;
+    private static final int DATABASE_VERSION = 7;
     
     // Table names
     private static final String TABLE_BENCHMARKS = "benchmarks";
@@ -47,6 +47,7 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
     private static final String COLUMN_RUN_TYPE = "run_type";
     private static final String COLUMN_SYNCED = "synced";
     private static final String COLUMN_REMOTE_ID = "remote_id";
+    private static final String COLUMN_AUTH_FAILURE_COUNT = "auth_failure_count";
     
     // Performance scores
     private static final String COLUMN_OVERALL_SCORE = "overall_score";
@@ -150,6 +151,9 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
             Log.d(TAG, "Removed " + deleted + " legacy/incomplete benchmark rows during v6 upgrade");
             rebuildDerivedTables(db);
         }
+        if (oldVersion < 7) {
+            db.execSQL("ALTER TABLE " + TABLE_BENCHMARKS + " ADD COLUMN " + COLUMN_AUTH_FAILURE_COUNT + " INTEGER NOT NULL DEFAULT 0");
+        }
     }
     
     private void createBenchmarksTable(SQLiteDatabase db) {
@@ -168,6 +172,7 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
                 COLUMN_RUN_TYPE + " TEXT NOT NULL DEFAULT 'full', " +
                 COLUMN_SYNCED + " INTEGER NOT NULL DEFAULT 0, " +
                 COLUMN_REMOTE_ID + " TEXT, " +
+                COLUMN_AUTH_FAILURE_COUNT + " INTEGER NOT NULL DEFAULT 0, " +
                 COLUMN_OVERALL_SCORE + " INTEGER NOT NULL, " +
                 COLUMN_CRYPTO_SCORE + " INTEGER, " +
                 COLUMN_EFFICIENCY_SCORE + " INTEGER, " +
@@ -254,6 +259,7 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
         String effectiveRunType = ("scheduled".equals(runType) || "full".equals(runType)) ? runType : "full";
         values.put(COLUMN_RUN_TYPE, effectiveRunType);
         values.put(COLUMN_SYNCED, initialSynced);
+        values.put(COLUMN_AUTH_FAILURE_COUNT, 0);
         
         values.put(COLUMN_OVERALL_SCORE, metrics.getOverallScore());
         values.put(COLUMN_CRYPTO_SCORE, metrics.getCryptoScore());
@@ -346,7 +352,34 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
         ContentValues values = new ContentValues();
         values.put(COLUMN_SYNCED, 1);
         values.put(COLUMN_REMOTE_ID, remoteId);
+        values.put(COLUMN_AUTH_FAILURE_COUNT, 0);
         db.update(TABLE_BENCHMARKS, values, COLUMN_ID + " = ?", new String[]{String.valueOf(localId)});
+    }
+
+    public int incrementAuthFailureCount(long localId) {
+        SQLiteDatabase db = this.getWritableDatabase();
+        db.beginTransaction();
+        try {
+            db.execSQL(
+                    "UPDATE " + TABLE_BENCHMARKS +
+                            " SET " + COLUMN_AUTH_FAILURE_COUNT + " = COALESCE(" + COLUMN_AUTH_FAILURE_COUNT + ", 0) + 1" +
+                            " WHERE " + COLUMN_ID + " = ?",
+                    new Object[]{localId}
+            );
+            int updatedCount = 0;
+            try (Cursor cursor = db.rawQuery(
+                    "SELECT " + COLUMN_AUTH_FAILURE_COUNT + " FROM " + TABLE_BENCHMARKS +
+                            " WHERE " + COLUMN_ID + " = ?",
+                    new String[]{String.valueOf(localId)})) {
+                if (cursor.moveToFirst() && !cursor.isNull(0)) {
+                    updatedCount = cursor.getInt(0);
+                }
+            }
+            db.setTransactionSuccessful();
+            return updatedCount;
+        } finally {
+            db.endTransaction();
+        }
     }
 
     public void markRunPermanentFailure(long localId) {
@@ -624,6 +657,10 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
         int remoteIdIdx = cursor.getColumnIndex(COLUMN_REMOTE_ID);
         if (remoteIdIdx != -1 && !cursor.isNull(remoteIdIdx)) {
             result.setRemoteId(cursor.getString(remoteIdIdx));
+        }
+        int authFailureIdx = cursor.getColumnIndex(COLUMN_AUTH_FAILURE_COUNT);
+        if (authFailureIdx != -1 && !cursor.isNull(authFailureIdx)) {
+            result.setAuthFailureCount(cursor.getInt(authFailureIdx));
         }
         
         return result;

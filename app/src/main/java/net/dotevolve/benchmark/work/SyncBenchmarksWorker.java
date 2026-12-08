@@ -45,6 +45,9 @@ public class SyncBenchmarksWorker extends Worker {
     static final int MAX_TRANSIENT_ERRORS_PER_RUN = 20;
 
     @VisibleForTesting
+    static final int MAX_AUTH_ERRORS_PER_RUN = 5;
+
+    @VisibleForTesting
     static final long BACKOFF_DELAY_MINUTES = 2L;
 
     @VisibleForTesting
@@ -60,6 +63,7 @@ public class SyncBenchmarksWorker extends Worker {
         void updateClientRunId(long localId, String clientRunId);
         void markRunSynced(long localId, String remoteId);
         void markRunPermanentFailure(long localId);
+        int incrementAuthFailureCount(long localId);
     }
 
     @VisibleForTesting
@@ -108,6 +112,11 @@ public class SyncBenchmarksWorker extends Worker {
             public void markRunPermanentFailure(long localId) {
                 dbHelper.markRunPermanentFailure(localId);
             }
+
+            @Override
+            public int incrementAuthFailureCount(long localId) {
+                return dbHelper.incrementAuthFailureCount(localId);
+            }
         };
 
         ResultEnricher enricher = (result, syncStore) -> {
@@ -153,6 +162,8 @@ public class SyncBenchmarksWorker extends Worker {
         long cursorId = -1L;
         boolean hasTransientError = false;
         int transientErrorCount = 0;
+        int authErrorCount = 0;
+        boolean pausedOnErrorCap = false;
         boolean stoppedEarly = false;
         int totalProcessed = 0;
 
@@ -194,22 +205,40 @@ public class SyncBenchmarksWorker extends Worker {
                 } else if (apiResult.status == BenchmarkApiClient.ApiResultStatus.PERMANENT_ERROR) {
                     store.markRunPermanentFailure(result.getId());
                     logError("Permanent failure syncing run " + result.getId() + ": " + apiResult.errorMessage, null);
-                } else if (shouldMarkAuthErrorPermanent(apiResult.httpStatusCode, attemptCount)) {
-                    store.markRunPermanentFailure(result.getId());
-                    logError("Persistent 401 App Check failure syncing run " + result.getId() +
-                            " after attempt " + attemptCount + "; marking permanent failure.", null);
+                } else if (apiResult.httpStatusCode == 401) {
+                    int rowAuthFailures = store.incrementAuthFailureCount(result.getId());
+                    result.setAuthFailureCount(rowAuthFailures);
+                    authErrorCount++;
+                    if (shouldMarkAuthErrorPermanent(apiResult.httpStatusCode, rowAuthFailures)) {
+                        store.markRunPermanentFailure(result.getId());
+                        logError("Persistent 401 App Check failure syncing run " + result.getId() +
+                                " after " + rowAuthFailures + " auth attempts; marking permanent failure.", null);
+                    } else {
+                        hasTransientError = true;
+                        transientErrorCount++;
+                        logWarn("Transient 401 App Check failure syncing run " + result.getId() +
+                                " (rowAuthAttempt=" + rowAuthFailures + "): " + apiResult.errorMessage);
+                    }
+                    if (authErrorCount >= MAX_AUTH_ERRORS_PER_RUN
+                            || transientErrorCount >= MAX_TRANSIENT_ERRORS_PER_RUN) {
+                        pausedOnErrorCap = true;
+                        logWarn("Reached per-run error cap (authErrors=" + authErrorCount +
+                                ", transientErrors=" + transientErrorCount + "); pausing batch drain.");
+                        break;
+                    }
                 } else {
                     hasTransientError = true;
                     transientErrorCount++;
                     logWarn("Transient failure syncing run " + result.getId() + ": " + apiResult.errorMessage);
                     if (transientErrorCount >= MAX_TRANSIENT_ERRORS_PER_RUN) {
+                        pausedOnErrorCap = true;
                         logWarn("Reached per-run transient error cap (" + MAX_TRANSIENT_ERRORS_PER_RUN + "); pausing batch drain.");
                         break;
                     }
                 }
             }
 
-            if (stoppedEarly || transientErrorCount >= MAX_TRANSIENT_ERRORS_PER_RUN) {
+            if (stoppedEarly || pausedOnErrorCap) {
                 break;
             }
             if (batch.size() < BATCH_SIZE) {
@@ -224,7 +253,7 @@ public class SyncBenchmarksWorker extends Worker {
             cursorId = last.getId();
         }
 
-        if (hasTransientError) {
+        if (hasTransientError || pausedOnErrorCap) {
             if (shouldRetryTransientFailure(attemptCount)) {
                 return SyncOutcome.RETRY;
             }
@@ -238,8 +267,8 @@ public class SyncBenchmarksWorker extends Worker {
     }
 
     @VisibleForTesting
-    static boolean shouldMarkAuthErrorPermanent(int httpStatusCode, int runAttemptCount) {
-        return httpStatusCode == 401 && runAttemptCount >= MAX_401_RETRY_ATTEMPT;
+    static boolean shouldMarkAuthErrorPermanent(int httpStatusCode, int rowAuthFailureCount) {
+        return httpStatusCode == 401 && rowAuthFailureCount >= MAX_401_RETRY_ATTEMPT;
     }
 
     @VisibleForTesting

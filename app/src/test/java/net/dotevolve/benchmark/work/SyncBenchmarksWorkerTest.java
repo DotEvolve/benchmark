@@ -227,16 +227,17 @@ public class SyncBenchmarksWorkerTest {
     }
 
     @Test
-    public void processPendingRuns_marksPersistent401AsPermanentAtThreshold() {
+    public void processPendingRuns_highWorkerAttemptCountDoesNotImmediatelyFailFreshRowOnFirst401() {
         InMemorySyncStore store = new InMemorySyncStore();
         store.add(createValidResult(1, 1_700_000_001_000L));
         store.add(createValidResult(2, 1_700_000_002_000L));
 
-        SyncBenchmarksWorker.SyncOutcome outcome = SyncBenchmarksWorker.processPendingRuns(
+        // Even at high worker attemptCount (e.g. from prior 503 retries), row 2's first 401 must retry, not fail permanently.
+        SyncBenchmarksWorker.SyncOutcome firstOutcome = SyncBenchmarksWorker.processPendingRuns(
                 store,
                 result -> {
                     if (result.getId() == 2) {
-                        return BenchmarkApiClient.ApiResult.transientError(401, "Invalid App Check token");
+                        return BenchmarkApiClient.ApiResult.transientError(401, "Temporary App Check timeout");
                     }
                     return BenchmarkApiClient.ApiResult.success("remote-" + result.getId(), 201);
                 },
@@ -245,9 +246,57 @@ public class SyncBenchmarksWorkerTest {
                 () -> false
         );
 
-        assertEquals(SyncBenchmarksWorker.SyncOutcome.SUCCESS, outcome);
-        assertEquals(-1, store.getSyncedState(2));
+        assertEquals(SyncBenchmarksWorker.SyncOutcome.RETRY, firstOutcome);
+        assertEquals(0, store.getSyncedState(2));
+        assertEquals(1, store.getAuthFailureCount(2));
         assertEquals(1, store.getSyncedState(1));
+
+        // On row 2's second 401, its per-row auth failure count reaches MAX_401_RETRY_ATTEMPT and marks permanent failure.
+        SyncBenchmarksWorker.SyncOutcome secondOutcome = SyncBenchmarksWorker.processPendingRuns(
+                store,
+                result -> BenchmarkApiClient.ApiResult.transientError(401, "Invalid App Check token"),
+                null,
+                SyncBenchmarksWorker.MAX_401_RETRY_ATTEMPT,
+                () -> false
+        );
+
+        assertEquals(SyncBenchmarksWorker.SyncOutcome.SUCCESS, secondOutcome);
+        assertEquals(-1, store.getSyncedState(2));
+        assertEquals(SyncBenchmarksWorker.MAX_401_RETRY_ATTEMPT, store.getAuthFailureCount(2));
+    }
+
+    @Test
+    public void processPendingRuns_stopsAtPerRunAuthErrorCapWithoutWipingBacklog() {
+        InMemorySyncStore store = new InMemorySyncStore();
+        // Pre-seed 12 rows already at 1 prior auth failure so a 2nd 401 would hit MAX_401_RETRY_ATTEMPT
+        for (int i = 1; i <= 12; i++) {
+            BenchmarkResult r = createValidResult(i, 1_700_000_000_000L + i * 1_000L);
+            r.setAuthFailureCount(SyncBenchmarksWorker.MAX_401_RETRY_ATTEMPT - 1);
+            store.add(r);
+        }
+
+        AtomicInteger uploads = new AtomicInteger(0);
+        SyncBenchmarksWorker.SyncOutcome outcome = SyncBenchmarksWorker.processPendingRuns(
+                store,
+                result -> {
+                    uploads.incrementAndGet();
+                    return BenchmarkApiClient.ApiResult.transientError(401, "App Check outage");
+                },
+                null,
+                SyncBenchmarksWorker.MAX_401_RETRY_ATTEMPT,
+                () -> false
+        );
+
+        assertEquals(SyncBenchmarksWorker.SyncOutcome.RETRY, outcome);
+        assertEquals(SyncBenchmarksWorker.MAX_AUTH_ERRORS_PER_RUN, uploads.get());
+        // Only the newest MAX_AUTH_ERRORS_PER_RUN (IDs 8..12) were evaluated; older backlog (IDs 1..7) remains untouched.
+        for (int i = 8; i <= 12; i++) {
+            assertEquals(-1, store.getSyncedState(i));
+        }
+        for (int i = 1; i <= 7; i++) {
+            assertEquals(0, store.getSyncedState(i));
+            assertEquals(SyncBenchmarksWorker.MAX_401_RETRY_ATTEMPT - 1, store.getAuthFailureCount(i));
+        }
     }
 
     private static BenchmarkResult createValidResult(long id, long timestamp) {
@@ -293,6 +342,10 @@ public class SyncBenchmarksWorkerTest {
             return Objects.requireNonNull(rows.get(id)).getSynced();
         }
 
+        int getAuthFailureCount(long id) {
+            return Objects.requireNonNull(rows.get(id)).getAuthFailureCount();
+        }
+
         @Override
         public List<BenchmarkResult> getPendingSyncRunsBefore(int limit, long beforeTimestamp, long beforeId) {
             List<BenchmarkResult> matching = new ArrayList<>();
@@ -335,6 +388,7 @@ public class SyncBenchmarksWorkerTest {
             if (r != null) {
                 r.setSynced(1);
                 r.setRemoteId(remoteId);
+                r.setAuthFailureCount(0);
             }
         }
 
@@ -344,6 +398,17 @@ public class SyncBenchmarksWorkerTest {
             if (r != null) {
                 r.setSynced(-1);
             }
+        }
+
+        @Override
+        public int incrementAuthFailureCount(long localId) {
+            BenchmarkResult r = rows.get(localId);
+            if (r == null) {
+                return 0;
+            }
+            int updated = r.getAuthFailureCount() + 1;
+            r.setAuthFailureCount(updated);
+            return updated;
         }
     }
 }
