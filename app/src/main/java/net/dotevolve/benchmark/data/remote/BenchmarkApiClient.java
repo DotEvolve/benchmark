@@ -93,23 +93,144 @@ public class BenchmarkApiClient {
     }
 
     public ApiResult uploadBenchmark(PerformanceMetrics metrics, String clientRunId) {
+        if (metrics == null || !metrics.isValidForUpload()) {
+            logError("Refusing to upload incomplete PerformanceMetrics", null);
+            return ApiResult.permanentError(-1, "Missing or invalid benchmark parameters");
+        }
         try {
             JSONObject payload = buildPayload(metrics, clientRunId);
+            String validationError = validatePayloadForUpload(payload);
+            if (validationError != null) {
+                logError("Refusing to upload invalid payload: " + validationError, null);
+                return ApiResult.permanentError(-1, validationError);
+            }
             return executeUpload(payload);
         } catch (JSONException e) {
-            Log.e(TAG, "Failed to serialize metrics to JSON", e);
+            logError("Failed to serialize metrics to JSON", e);
             return ApiResult.permanentError(-1, e.getMessage());
         }
     }
 
     public ApiResult uploadBenchmark(BenchmarkResult result) {
+        if (!isValidResultForUpload(result)) {
+            logError("Refusing to upload incomplete BenchmarkResult", null);
+            return ApiResult.permanentError(-1, "Missing or invalid benchmark parameters");
+        }
         try {
             JSONObject payload = buildPayload(result);
+            String validationError = validatePayloadForUpload(payload);
+            if (validationError != null) {
+                logError("Refusing to upload invalid payload: " + validationError, null);
+                return ApiResult.permanentError(-1, validationError);
+            }
             return executeUpload(payload);
         } catch (JSONException e) {
-            Log.e(TAG, "Failed to serialize BenchmarkResult to JSON", e);
+            logError("Failed to serialize BenchmarkResult to JSON", e);
             return ApiResult.permanentError(-1, e.getMessage());
         }
+    }
+
+    public static boolean isValidResultForUpload(@Nullable BenchmarkResult result) {
+        if (result == null) {
+            return false;
+        }
+        String runType = result.getRunType();
+        if (!"full".equals(runType) && !"scheduled".equals(runType)) {
+            return false;
+        }
+        if (isBlank(result.getDeviceModel()) ||
+                isBlank(result.getAndroidVersion()) ||
+                isBlank(result.getArchitecture()) ||
+                isBlank(result.getBenchmarkVersion()) ||
+                "unknown".equalsIgnoreCase(result.getBenchmarkVersion().trim())) {
+            return false;
+        }
+        if (result.getCpuCores() <= 0 || result.getTotalMemory() <= 0) {
+            return false;
+        }
+        if (result.getSha1Time() <= 0 ||
+                result.getMd5Time() <= 0 ||
+                result.getAesTime() <= 0 ||
+                result.getLoopTime() <= 0 ||
+                result.getMatrixTime() <= 0 ||
+                result.getSortTime() <= 0 ||
+                result.getCompressionTime() <= 0 ||
+                result.getMemoryBandwidthTime() <= 0 ||
+                result.getMultiThreadedTime() <= 0) {
+            return false;
+        }
+        return isValidScore(result.getOverallScore()) &&
+                isValidScore(result.getCryptoScore()) &&
+                isValidScore(result.getComputationalScore()) &&
+                isValidScore(result.getMemoryScore()) &&
+                isValidScore(result.getEfficiencyScore()) &&
+                isValidScore(result.getStabilityScore()) &&
+                isValidScore(result.getMultiThreadingScore());
+    }
+
+    @Nullable
+    public static String validatePayloadForUpload(@Nullable JSONObject payload) {
+        if (payload == null) {
+            return "Payload is null";
+        }
+        String[] requiredStrings = {
+                "clientRunId", "runType", "deviceModel",
+                "androidVersion", "architecture", "benchmarkVersion"
+        };
+        for (String key : requiredStrings) {
+            String value = payload.optString(key, "");
+            if (value.trim().isEmpty()) {
+                return "Missing required field: " + key;
+            }
+        }
+        String runType = payload.optString("runType", "");
+        if (!"full".equals(runType) && !"scheduled".equals(runType)) {
+            return "Invalid runType: " + runType;
+        }
+        if (payload.optInt("cpuCores", 0) <= 0 || payload.optInt("cpuCores", 0) > 256) {
+            return "Invalid cpuCores";
+        }
+        if (payload.optLong("totalMemory", 0L) <= 0L) {
+            return "Invalid totalMemory";
+        }
+        if (payload.optLong("clientTimestampMs", 0L) <= 0L) {
+            return "Invalid clientTimestampMs";
+        }
+        String[] scoreKeys = {
+                "overallScore", "cryptoScore", "computationalScore",
+                "memoryScore", "efficiencyScore", "stabilityScore", "multiThreadingScore"
+        };
+        for (String key : scoreKeys) {
+            if (!payload.has(key)) {
+                return "Missing score: " + key;
+            }
+            int score = payload.optInt(key, -1);
+            if (!isValidScore(score)) {
+                return "Invalid score " + key + ": " + score;
+            }
+        }
+        String[] positiveTimingKeys = {
+                "sha1TotalTime", "md5TotalTime", "aesTotalTime",
+                "loopOverheadTime", "matrixMultiplicationTime", "sortingTime",
+                "compressionTime", "memoryBandwidthTime", "multiThreadedTime"
+        };
+        for (String key : positiveTimingKeys) {
+            if (payload.optLong(key, 0L) <= 0L) {
+                return "Missing or zero timing: " + key;
+            }
+        }
+        if (payload.optLong("rsaTotalTime", -1L) < 0L) {
+            return "Invalid rsaTotalTime";
+        }
+        return null;
+    }
+
+    private static boolean isValidScore(int score) {
+        return score >= 0 && score <= 100;
+    }
+
+    private static boolean isBlank(@Nullable String value) {
+        return value == null || value.trim().isEmpty();
     }
 
     public JSONObject buildPayload(PerformanceMetrics metrics, String clientRunId) throws JSONException {
@@ -202,6 +323,19 @@ public class BenchmarkApiClient {
     }
 
     public ApiResult executeUpload(JSONObject payload) {
+        ApiResult firstAttempt = executeUploadAttempt(payload, false);
+        if (firstAttempt.httpStatusCode == 401) {
+            logWarn("Received 401; refreshing Firebase App Check token and retrying once");
+            ApiResult retryAttempt = executeUploadAttempt(payload, true);
+            if (retryAttempt.httpStatusCode == 401) {
+                return ApiResult.transientError(401, retryAttempt.errorMessage);
+            }
+            return retryAttempt;
+        }
+        return firstAttempt;
+    }
+
+    private ApiResult executeUploadAttempt(JSONObject payload, boolean forceRefreshAppCheck) {
         HttpURLConnection connection = null;
         try {
             String fullUrl = baseUrl.replaceAll("/+$", "") + "/api/v1/benchmarks";
@@ -214,7 +348,7 @@ public class BenchmarkApiClient {
             connection.setReadTimeout(DEFAULT_TIMEOUT_MS);
             connection.setDoOutput(true);
 
-            attachAppCheckToken(connection);
+            attachAppCheckToken(connection, forceRefreshAppCheck);
 
             byte[] jsonBytes = payload.toString().getBytes(StandardCharsets.UTF_8);
             connection.setFixedLengthStreamingMode(jsonBytes.length);
@@ -228,26 +362,26 @@ public class BenchmarkApiClient {
             if (statusCode == HttpURLConnection.HTTP_CREATED || statusCode == HttpURLConnection.HTTP_OK) {
                 String responseBody = readStream(connection.getInputStream());
                 String remoteId = parseRemoteId(responseBody, payload.optString("clientRunId", null));
-                Log.d(TAG, "Uploaded benchmark successfully: status=" + statusCode + ", id=" + remoteId);
+                logDebug("Uploaded benchmark successfully: status=" + statusCode + ", id=" + remoteId);
                 return ApiResult.success(remoteId, statusCode);
-            } else if (statusCode == 400 || statusCode == 401 || statusCode == 403 || statusCode == 422) {
+            } else if (statusCode == 400 || statusCode == 403 || statusCode == 422) {
                 String errorBody = readStream(connection.getErrorStream());
-                Log.e(TAG, "Permanent API error: status=" + statusCode + ", body=" + errorBody);
+                logError("Permanent API error: status=" + statusCode + ", body=" + errorBody, null);
                 return ApiResult.permanentError(statusCode, errorBody);
-            } else if (statusCode == 429 || (statusCode >= 500 && statusCode <= 599)) {
+            } else if (statusCode == 401 || statusCode == 429 || (statusCode >= 500 && statusCode <= 599)) {
                 String errorBody = readStream(connection.getErrorStream());
-                Log.w(TAG, "Transient API error: status=" + statusCode + ", body=" + errorBody);
+                logWarn("Transient API error: status=" + statusCode + ", body=" + errorBody);
                 return ApiResult.transientError(statusCode, errorBody);
             } else {
                 String errorBody = readStream(connection.getErrorStream());
-                Log.w(TAG, "Unexpected API status: " + statusCode + ", body=" + errorBody);
+                logWarn("Unexpected API status: " + statusCode + ", body=" + errorBody);
                 return ApiResult.transientError(statusCode, errorBody);
             }
         } catch (IOException e) {
-            Log.w(TAG, "Network I/O error uploading benchmark: " + e.getMessage());
+            logWarn("Network I/O error uploading benchmark: " + e.getMessage());
             return ApiResult.transientError(-1, e.getMessage());
         } catch (Exception e) {
-            Log.e(TAG, "Unexpected error uploading benchmark", e);
+            logError("Unexpected error uploading benchmark", e);
             return ApiResult.transientError(-1, e.getMessage());
         } finally {
             if (connection != null) {
@@ -256,16 +390,16 @@ public class BenchmarkApiClient {
         }
     }
 
-    private void attachAppCheckToken(HttpURLConnection connection) {
+    private void attachAppCheckToken(HttpURLConnection connection, boolean forceRefresh) {
         try {
             FirebaseAppCheck appCheck = FirebaseAppCheck.getInstance();
-            Task<AppCheckToken> tokenTask = appCheck.getAppCheckToken(false);
+            Task<AppCheckToken> tokenTask = appCheck.getAppCheckToken(forceRefresh);
             AppCheckToken token = Tasks.await(tokenTask, 3, TimeUnit.SECONDS);
             if (token != null && token.getToken() != null && !token.getToken().isEmpty()) {
                 connection.setRequestProperty("X-Firebase-AppCheck", token.getToken());
             }
         } catch (Throwable t) {
-            Log.d(TAG, "Firebase App Check token not attached (non-fatal): " + t.getMessage());
+            logDebug("Firebase App Check token not attached (non-fatal): " + t.getMessage());
         }
     }
 
@@ -296,6 +430,34 @@ public class BenchmarkApiClient {
             return sb.toString().trim();
         } catch (IOException e) {
             return "";
+        }
+    }
+
+    private static void logDebug(String message) {
+        try {
+            Log.d(TAG, message);
+        } catch (RuntimeException ignored) {
+            // Ignored in local JVM unit tests where android.util.Log is not mocked
+        }
+    }
+
+    private static void logWarn(String message) {
+        try {
+            Log.w(TAG, message);
+        } catch (RuntimeException ignored) {
+            // Ignored in local JVM unit tests where android.util.Log is not mocked
+        }
+    }
+
+    private static void logError(String message, @Nullable Throwable error) {
+        try {
+            if (error != null) {
+                Log.e(TAG, message, error);
+            } else {
+                Log.e(TAG, message);
+            }
+        } catch (RuntimeException ignored) {
+            // Ignored in local JVM unit tests where android.util.Log is not mocked
         }
     }
 }

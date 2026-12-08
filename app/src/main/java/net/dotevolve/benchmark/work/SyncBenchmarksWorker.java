@@ -65,6 +65,11 @@ public class SyncBenchmarksWorker extends Worker {
             if (result.getClientDeviceId() == null || result.getClientDeviceId().trim().isEmpty()) {
                 result.setClientDeviceId(DeviceIdentityProvider.getOrCreateClientDeviceId(context));
             }
+            if (!BenchmarkApiClient.isValidResultForUpload(result)) {
+                dbHelper.markRunPermanentFailure(result.getId());
+                Log.e(TAG, "Skipping invalid/incomplete run " + result.getId() + " and marking permanent failure");
+                continue;
+            }
             BenchmarkApiClient.ApiResult apiResult = client.uploadBenchmark(result);
             if (apiResult.status == BenchmarkApiClient.ApiResultStatus.SUCCESS) {
                 dbHelper.markRunSynced(result.getId(), apiResult.remoteId);

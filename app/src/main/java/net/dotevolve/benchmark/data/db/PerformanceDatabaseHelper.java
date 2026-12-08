@@ -25,7 +25,7 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
     
     private static final String TAG = "PerformanceDB";
     private static final String DATABASE_NAME = "benchmark_performance.db";
-    private static final int DATABASE_VERSION = 5;
+    private static final int DATABASE_VERSION = 6;
     
     // Table names
     private static final String TABLE_BENCHMARKS = "benchmarks";
@@ -132,6 +132,24 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
             db.execSQL("ALTER TABLE " + TABLE_BENCHMARKS + " ADD COLUMN " + COLUMN_DEVICE_MANUFACTURER + " TEXT");
             db.execSQL("ALTER TABLE " + TABLE_BENCHMARKS + " ADD COLUMN " + COLUMN_DEVICE_BRAND + " TEXT");
         }
+        if (oldVersion < 6) {
+            int deleted = db.delete(
+                    TABLE_BENCHMARKS,
+                    COLUMN_RUN_TYPE + " = 'legacy' OR " +
+                            COLUMN_SHA1_TIME + " <= 0 OR " +
+                            COLUMN_MD5_TIME + " <= 0 OR " +
+                            COLUMN_AES_TIME + " <= 0 OR " +
+                            COLUMN_LOOP_TIME + " <= 0 OR " +
+                            COLUMN_MATRIX_TIME + " <= 0 OR " +
+                            COLUMN_SORT_TIME + " <= 0 OR " +
+                            COLUMN_COMPRESSION_TIME + " <= 0 OR " +
+                            COLUMN_MEMORY_BANDWIDTH_TIME + " <= 0 OR " +
+                            COLUMN_MULTI_THREAD_TIME + " <= 0",
+                    null
+            );
+            Log.d(TAG, "Removed " + deleted + " legacy/incomplete benchmark rows during v6 upgrade");
+            rebuildDerivedTables(db);
+        }
     }
     
     private void createBenchmarksTable(SQLiteDatabase db) {
@@ -229,7 +247,8 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
                 ? clientRunId
                 : java.util.UUID.randomUUID().toString();
         values.put(COLUMN_CLIENT_RUN_ID, effectiveClientRunId);
-        values.put(COLUMN_RUN_TYPE, runType != null ? runType : "full");
+        String effectiveRunType = ("scheduled".equals(runType) || "full".equals(runType)) ? runType : "full";
+        values.put(COLUMN_RUN_TYPE, effectiveRunType);
         values.put(COLUMN_SYNCED, 0);
         
         values.put(COLUMN_OVERALL_SCORE, metrics.getOverallScore());
@@ -262,8 +281,8 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
         long result = db.insert(TABLE_BENCHMARKS, null, values);
         
         if (result != -1) {
-            updateDeviceInfo(metrics.getDeviceModel(), timestamp, metrics.getOverallScore());
-            updatePerformanceTrends(metrics.getDeviceModel(), timestamp, metrics.getOverallScore());
+            updateDeviceInfo(db, metrics.getDeviceModel(), timestamp, metrics.getOverallScore());
+            updatePerformanceTrends(db, metrics.getDeviceModel(), timestamp, metrics.getOverallScore());
         }
         return result;
     }
@@ -273,7 +292,7 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
         SQLiteDatabase db = this.getReadableDatabase();
         String limitClause = limit > 0 ? " LIMIT " + limit : "";
         String query = "SELECT * FROM " + TABLE_BENCHMARKS +
-                      " WHERE " + COLUMN_SYNCED + " = 0 AND " + COLUMN_RUN_TYPE + " = 'full'" +
+                      " WHERE " + COLUMN_SYNCED + " = 0 AND " + COLUMN_RUN_TYPE + " IN ('full', 'scheduled')" +
                       " ORDER BY " + COLUMN_TIMESTAMP + " ASC" + limitClause;
 
         Cursor cursor = db.rawQuery(query, null);
@@ -298,6 +317,13 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
         SQLiteDatabase db = this.getWritableDatabase();
         ContentValues values = new ContentValues();
         values.put(COLUMN_SYNCED, -1);
+        db.update(TABLE_BENCHMARKS, values, COLUMN_ID + " = ?", new String[]{String.valueOf(localId)});
+    }
+
+    public void markRunLocalOnly(long localId) {
+        SQLiteDatabase db = this.getWritableDatabase();
+        ContentValues values = new ContentValues();
+        values.put(COLUMN_SYNCED, -2);
         db.update(TABLE_BENCHMARKS, values, COLUMN_ID + " = ?", new String[]{String.valueOf(localId)});
     }
 
@@ -396,10 +422,27 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
         return stats;
     }
     
+    private void rebuildDerivedTables(SQLiteDatabase db) {
+        db.delete(TABLE_DEVICE_INFO, null, null);
+        db.delete(TABLE_PERFORMANCE_TRENDS, null, null);
+        String query = "SELECT " + COLUMN_DEVICE_MODEL + ", " + COLUMN_TIMESTAMP + ", " + COLUMN_OVERALL_SCORE +
+                " FROM " + TABLE_BENCHMARKS +
+                " ORDER BY " + COLUMN_TIMESTAMP + " ASC";
+        try (Cursor cursor = db.rawQuery(query, null)) {
+            while (cursor.moveToNext()) {
+                String model = cursor.getString(0);
+                long ts = cursor.getLong(1);
+                int score = cursor.getInt(2);
+                if (model != null && !model.isEmpty()) {
+                    updateDeviceInfo(db, model, ts, score);
+                    updatePerformanceTrends(db, model, ts, score);
+                }
+            }
+        }
+    }
+
     // Update device info
-    private void updateDeviceInfo(String deviceModel, long timestamp, int score) {
-        SQLiteDatabase db = this.getWritableDatabase();
-        
+    private void updateDeviceInfo(SQLiteDatabase db, String deviceModel, long timestamp, int score) {
         // Check if device exists
         String query = "SELECT * FROM " + TABLE_DEVICE_INFO + 
                       " WHERE " + COLUMN_DEVICE_MODEL + " = ?";
@@ -436,11 +479,9 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
     }
     
     // Update performance trends (simplified - would need more complex logic for real trends)
-    private void updatePerformanceTrends(String deviceModel, long timestamp, int score) {
+    private void updatePerformanceTrends(SQLiteDatabase db, String deviceModel, long timestamp, int score) {
         // This is a simplified implementation
         // In a real app, you'd want more sophisticated trend analysis
-        SQLiteDatabase db = this.getWritableDatabase();
-
         SimpleDateFormat sdf = new java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US);
         String date = sdf.format(new Date(timestamp));
         

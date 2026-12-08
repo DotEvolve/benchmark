@@ -85,6 +85,12 @@
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize"
             android:theme="@style/Theme.Benchmark"
             android:parentActivityName=".ui.HistoryActivity" />
+        <activity
+            android:name=".ui.SettingsActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize"
+            android:theme="@style/Theme.Benchmark"
+            android:parentActivityName=".ui.MainActivity" />
     </application>
 
 </manifest>

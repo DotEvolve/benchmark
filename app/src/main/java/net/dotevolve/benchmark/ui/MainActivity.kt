@@ -11,7 +11,6 @@ import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import kotlin.coroutines.cancellation.CancellationException
-import androidx.appcompat.app.AppCompatDelegate
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -55,7 +54,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import androidx.core.content.edit
 import com.google.android.gms.ads.AdError
 import com.google.android.gms.ads.AdRequest
 import com.google.android.gms.ads.AdSize
@@ -66,12 +64,15 @@ import com.google.android.gms.ads.MobileAds
 import com.google.android.gms.ads.RequestConfiguration
 import com.google.android.gms.ads.interstitial.InterstitialAd
 import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Icon
 import net.dotevolve.benchmark.BuildConfig
 import net.dotevolve.benchmark.R
 import net.dotevolve.benchmark.ads.GoogleMobileAdsConsentManager
 import net.dotevolve.benchmark.core.BenchmarkEngine
 import net.dotevolve.benchmark.core.PerformanceMetrics
-import net.dotevolve.benchmark.work.ScheduledBenchmarkWorker
+import net.dotevolve.benchmark.settings.BenchmarkSettings
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -114,13 +115,7 @@ class MainActivity : ComponentActivity() {
         bannerAdUnitId = getString(R.string.admob_banner_ad_unit_id)
         interstitialAdUnitId = getString(R.string.admob_interstitial_ad_unit_id)
 
-        val prefs = getSharedPreferences("settings", MODE_PRIVATE)
-        isDarkMode = if (prefs.contains("dark_mode")) {
-            prefs.getBoolean("dark_mode", false)
-        } else {
-            val nightMode = resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK
-            nightMode == android.content.res.Configuration.UI_MODE_NIGHT_YES
-        }
+        isDarkMode = BenchmarkSettings.isDarkThemeEffective(this)
 
         benchmarkEngine = BenchmarkEngine(this)
         setupBenchmarkCallbacks()
@@ -155,8 +150,9 @@ class MainActivity : ComponentActivity() {
                     onHistoryClick = {
                         startActivity(Intent(this, HistoryActivity::class.java))
                     },
-                    onToggleSchedule = { toggleSchedule() },
-                    onToggleDarkMode = { toggleDarkMode() },
+                    onSettingsClick = {
+                        startActivity(Intent(this, SettingsActivity::class.java))
+                    },
                     bannerAdUnitId = bannerAdUnitId
                 )
 
@@ -278,7 +274,7 @@ class MainActivity : ComponentActivity() {
             🚀 Starting Enhanced Performance Benchmark...
             
             This will test:
-            • SHA-1 Hash Performance
+            • SHA-512 Hash Performance
             • MD5 Hash Performance
             • AES Encryption Performance
             • Matrix Multiplication
@@ -353,27 +349,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun toggleSchedule() {
-        val prefs = getSharedPreferences("settings", MODE_PRIVATE)
-        val enabled = prefs.getBoolean("schedule_enabled", false)
-        if (enabled) {
-            ScheduledBenchmarkWorker.cancel(this)
-        } else {
-            ScheduledBenchmarkWorker.scheduleDaily(this)
-        }
-        prefs.edit { putBoolean("schedule_enabled", !enabled) }
-        Toast.makeText(this, if (!enabled) "Daily benchmark scheduled" else "Daily benchmark canceled", Toast.LENGTH_SHORT).show()
-    }
-
-    private fun toggleDarkMode() {
-        val prefs = getSharedPreferences("settings", MODE_PRIVATE)
-        val newValue = !isDarkMode
-        isDarkMode = newValue
-        prefs.edit { putBoolean("dark_mode", newValue) }
-        AppCompatDelegate.setDefaultNightMode(
-            if (newValue) AppCompatDelegate.MODE_NIGHT_YES else AppCompatDelegate.MODE_NIGHT_NO
-        )
-        Toast.makeText(this, if (newValue) "Dark mode on" else "Dark mode off", Toast.LENGTH_SHORT).show()
+    override fun onResume() {
+        super.onResume()
+        isDarkMode = BenchmarkSettings.isDarkThemeEffective(this)
     }
 
     private fun formatNanoTime(nanoTime: Long): String {
@@ -434,7 +412,7 @@ class MainActivity : ComponentActivity() {
             ${metrics.detailedTimingInfo}
             PERFORMANCE ANALYSIS
             Category: ${getPerformanceCategory(metrics.overallScore)}
-            Algorithm Comparison: SHA-1 vs MD5 efficiency analysis
+            Algorithm Comparison: SHA-512 vs MD5 efficiency analysis
             System Utilization: CPU and memory efficiency metrics
             
             Generated by CPU Benchmark App
@@ -489,8 +467,7 @@ fun MainScreen(
     onViewOnWebClick: () -> Unit,
     onShareClick: () -> Unit,
     onHistoryClick: () -> Unit,
-    onToggleSchedule: () -> Unit,
-    onToggleDarkMode: () -> Unit,
+    onSettingsClick: () -> Unit,
     bannerAdUnitId: String
 ) {
     Scaffold(
@@ -498,14 +475,16 @@ fun MainScreen(
             TopAppBar(
                 title = { Text("CPU Benchmark") },
                 actions = {
+                    IconButton(onClick = onSettingsClick) {
+                        Icon(Icons.Filled.Settings, contentDescription = "Settings")
+                    }
                     var expanded by remember { mutableStateOf(false) }
                     IconButton(onClick = { expanded = true }) {
                         Text("⋮")
                     }
                     DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
                         DropdownMenuItem(text = { Text("History") }, onClick = { expanded = false; onHistoryClick() })
-                        DropdownMenuItem(text = { Text("Toggle Schedule") }, onClick = { expanded = false; onToggleSchedule() })
-                        DropdownMenuItem(text = { Text("Toggle Dark Mode") }, onClick = { expanded = false; onToggleDarkMode() })
+                        DropdownMenuItem(text = { Text("Settings") }, onClick = { expanded = false; onSettingsClick() })
                     }
                 }
             )
