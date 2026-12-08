@@ -74,22 +74,31 @@ public class BenchmarkEngineTest {
     }
 
     @Test
-    public void runLegacyBenchmark_resetsPreviousFullRunState() {
+    public void runComprehensiveBenchmark_scheduledRun_populatesAllTimingsAndResetsState() {
         PerformanceMetrics metrics = new PerformanceMetrics();
         BenchmarkEngine engine = new BenchmarkEngine(metrics, "this is just a test string");
 
         engine.runComprehensiveBenchmark();
+        assertEquals("full", metrics.getRunType());
+        assertTrue(metrics.isValidForUpload());
         int firstSampleCount = metrics.getSampleCountForTest();
         assertTrue(firstSampleCount > 100);
 
-        engine.runLegacyBenchmark();
-        assertEquals("legacy", metrics.getRunType());
+        engine.runComprehensiveBenchmark("scheduled");
+        assertEquals("scheduled", metrics.getRunType());
+        assertTrue(metrics.hasAllRequiredTimings());
+        assertTrue(metrics.isValidForUpload());
         assertTrue(metrics.getSha1TotalTime() > 0);
         assertTrue(metrics.getMd5TotalTime() > 0);
-        assertEquals(0L, metrics.getMatrixMultiplicationTime());
-        assertEquals(0L, metrics.getMemoryBandwidthTime());
-        // Only SHA-512 (40) + MD5 (40) samples remain after resetForNewRun()
-        assertEquals(80, metrics.getSampleCountForTest());
+        assertTrue(metrics.getAesTotalTime() > 0);
+        assertTrue(metrics.getLoopOverheadTime() > 0);
+        assertTrue(metrics.getMatrixMultiplicationTime() > 0);
+        assertTrue(metrics.getSortingTime() > 0);
+        assertTrue(metrics.getCompressionTime() > 0);
+        assertTrue(metrics.getMemoryBandwidthTime() > 0);
+        assertTrue(metrics.getMultiThreadedTime() > 0);
+        // Sample buffer must be reset cleanly, not accumulated across runs
+        assertEquals(firstSampleCount, metrics.getSampleCountForTest());
         assertBoundedScore(metrics.getOverallScore());
     }
 

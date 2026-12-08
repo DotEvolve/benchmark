@@ -22,23 +22,22 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.core.content.IntentCompat
 import net.dotevolve.benchmark.data.model.BenchmarkResult
+import net.dotevolve.benchmark.settings.BenchmarkSettings
 
 class ResultDetailActivity : ComponentActivity() {
+
+    private var isDarkMode by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         val result = IntentCompat.getSerializableExtra(intent, "benchmark_result", BenchmarkResult::class.java)
-
-        val prefs = getSharedPreferences("settings", MODE_PRIVATE)
-        val isDarkMode = if (prefs.contains("dark_mode")) {
-            prefs.getBoolean("dark_mode", false)
-        } else {
-            val nightMode = resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK
-            nightMode == android.content.res.Configuration.UI_MODE_NIGHT_YES
-        }
+        isDarkMode = BenchmarkSettings.isDarkThemeEffective(this)
 
         setContent {
             BenchmarkTheme(darkTheme = isDarkMode) {
@@ -49,14 +48,20 @@ class ResultDetailActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onResume() {
+        super.onResume()
+        isDarkMode = BenchmarkSettings.isDarkThemeEffective(this)
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ResultDetailScreen(result: BenchmarkResult?, onBackClick: () -> Unit) {
     val context = LocalContext.current
-    val webRunId = result?.remoteId?.takeIf { it.isNotBlank() }
-        ?: result?.clientRunId?.takeIf { it.isNotBlank() }
+    val webRunId = result?.takeIf { it.synced == 1 || !it.remoteId.isNullOrBlank() }?.let {
+        it.remoteId?.takeIf { id -> id.isNotBlank() } ?: it.clientRunId?.takeIf { id -> id.isNotBlank() }
+    }
 
     Scaffold(
         topBar = {
@@ -106,7 +111,8 @@ private fun generateDetails(result: BenchmarkResult): String {
 
     details.append("📅 TIMESTAMP\n")
     details.append("Date: ").append(result.formattedDate).append("\n")
-    details.append("Time: ").append(result.formattedTime).append("\n\n")
+    details.append("Time: ").append(result.formattedTime).append("\n")
+    details.append("Run Type: ").append(if ("scheduled" == result.runType) "Scheduled" else "Manual").append("\n\n")
 
     details.append("📱 DEVICE INFORMATION\n")
     details.append("Model: ").append(result.deviceModel).append("\n")
@@ -127,7 +133,7 @@ private fun generateDetails(result: BenchmarkResult): String {
     details.append("Stability: ").append(result.stabilityScore).append("/100\n\n")
 
     details.append("⏱️ TIMING RESULTS\n")
-    details.append("SHA-1 Time: ").append(formatNanoTime(result.sha1Time)).append("\n")
+    details.append("SHA-512 Time: ").append(formatNanoTime(result.sha1Time)).append("\n")
     details.append("MD5 Time: ").append(formatNanoTime(result.md5Time)).append("\n")
     details.append("AES Time: ").append(formatNanoTime(result.aesTime)).append("\n")
     details.append("RSA Time: ").append(formatNanoTime(result.rsaTime)).append("\n")

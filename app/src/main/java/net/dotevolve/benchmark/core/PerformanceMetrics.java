@@ -123,6 +123,7 @@ public class PerformanceMetrics {
     private String clientDeviceId;
     private volatile String lastClientRunId;
     private volatile String lastRemoteId;
+    private volatile boolean lastSavedLocally;
 
     // Performance scores
     private int overallScore;
@@ -496,7 +497,7 @@ public class PerformanceMetrics {
             count++;
         }
 
-        return count > 0 ? (int) Math.round(sum / count) : 50;
+        return count > 0 ? (int) Math.round(sum / count) : 0;
     }
 
     private int calculateEfficiencyScore() {
@@ -531,7 +532,7 @@ public class PerformanceMetrics {
         }
 
         if (count == 0) {
-            return 50;
+            return 0;
         }
         return applyExponentialSkew(ratioSum / count, SCORE_CURVE_K);
     }
@@ -558,7 +559,7 @@ public class PerformanceMetrics {
         }
 
         if (cvCount == 0) {
-            return sha1TotalTime > 0 ? 75 : 50;
+            return 0;
         }
 
         double meanCv = cvSum / cvCount;
@@ -567,55 +568,28 @@ public class PerformanceMetrics {
     }
 
     private int calculateComputationalScore() {
-        if (matrixMultiplicationTime <= 0 && sortingTime <= 0 && loopOverheadTime <= 0) {
-            return 50;
+        if (matrixMultiplicationTime <= 0 || sortingTime <= 0 || loopOverheadTime <= 0) {
+            return 0;
         }
 
-        if (matrixMultiplicationTime > 0 && sortingTime > 0 && loopOverheadTime > 0) {
-            double matrixScore = applyExponentialSkew(
-                    normalizeLogLatency(matrixMultiplicationTime / 1_000_000.0, MATRIX_BEST_MS, MATRIX_WORST_MS),
-                    SCORE_CURVE_K
-            );
-            double sortScore = applyExponentialSkew(
-                    normalizeLogLatency(sortingTime / 1_000_000.0, SORT_BEST_MS, SORT_WORST_MS),
-                    SCORE_CURVE_K
-            );
-            double loopScore = applyExponentialSkew(
-                    normalizeLogLatency(loopOverheadTime / 1_000_000.0, LOOP_BEST_MS, LOOP_WORST_MS),
-                    SCORE_CURVE_K
-            );
-            return (int) Math.round(matrixScore * 0.45 + sortScore * 0.35 + loopScore * 0.20);
-        }
-
-        double sum = 0.0;
-        int count = 0;
-        if (matrixMultiplicationTime > 0) {
-            sum += applyExponentialSkew(
-                    normalizeLogLatency(matrixMultiplicationTime / 1_000_000.0, MATRIX_BEST_MS, MATRIX_WORST_MS),
-                    SCORE_CURVE_K
-            );
-            count++;
-        }
-        if (sortingTime > 0) {
-            sum += applyExponentialSkew(
-                    normalizeLogLatency(sortingTime / 1_000_000.0, SORT_BEST_MS, SORT_WORST_MS),
-                    SCORE_CURVE_K
-            );
-            count++;
-        }
-        if (loopOverheadTime > 0) {
-            sum += applyExponentialSkew(
-                    normalizeLogLatency(loopOverheadTime / 1_000_000.0, LOOP_BEST_MS, LOOP_WORST_MS),
-                    SCORE_CURVE_K
-            );
-            count++;
-        }
-        return count > 0 ? (int) Math.round(sum / count) : 50;
+        double matrixScore = applyExponentialSkew(
+                normalizeLogLatency(matrixMultiplicationTime / 1_000_000.0, MATRIX_BEST_MS, MATRIX_WORST_MS),
+                SCORE_CURVE_K
+        );
+        double sortScore = applyExponentialSkew(
+                normalizeLogLatency(sortingTime / 1_000_000.0, SORT_BEST_MS, SORT_WORST_MS),
+                SCORE_CURVE_K
+        );
+        double loopScore = applyExponentialSkew(
+                normalizeLogLatency(loopOverheadTime / 1_000_000.0, LOOP_BEST_MS, LOOP_WORST_MS),
+                SCORE_CURVE_K
+        );
+        return (int) Math.round(matrixScore * 0.45 + sortScore * 0.35 + loopScore * 0.20);
     }
 
     private int calculateMemoryScore() {
         if (memoryBandwidthTime <= 0 || compressionTime <= 0) {
-            return 50;
+            return 0;
         }
 
         double bandwidthMbPerSec = calculateMemoryBandwidthMbPerSec();
@@ -635,11 +609,11 @@ public class PerformanceMetrics {
 
     private int calculateMultiThreadingScore() {
         if (multiThreadedTime <= 0 || sha1TotalTime <= 0) {
-            return 50;
+            return 0;
         }
 
         int effectiveCores = Math.max(1, Math.min(cpuCores, 8));
-        if (effectiveCores <= 1) {
+        if (effectiveCores == 1) {
             return applyExponentialSkew(0.5, SCORE_CURVE_K);
         }
 
@@ -941,6 +915,7 @@ public class PerformanceMetrics {
     public synchronized void resetRunIds() {
         this.lastClientRunId = null;
         this.lastRemoteId = null;
+        this.lastSavedLocally = false;
     }
 
     public synchronized String ensureClientRunId() {
@@ -950,8 +925,61 @@ public class PerformanceMetrics {
         return lastClientRunId;
     }
 
+    public boolean hasAllRequiredTimings() {
+        return sha1TotalTime > 0 &&
+                md5TotalTime > 0 &&
+                aesTotalTime > 0 &&
+                loopOverheadTime > 0 &&
+                matrixMultiplicationTime > 0 &&
+                sortingTime > 0 &&
+                compressionTime > 0 &&
+                memoryBandwidthTime > 0 &&
+                multiThreadedTime > 0;
+    }
+
+    public boolean isValidForUpload() {
+        if (!hasAllRequiredTimings()) {
+            return false;
+        }
+        String effectiveRunType = getRunType();
+        if (!"full".equals(effectiveRunType) && !"scheduled".equals(effectiveRunType)) {
+            return false;
+        }
+        if (isBlank(deviceModel) || isBlank(androidVersion) || isBlank(architecture)
+                || isBlank(benchmarkVersion) || "unknown".equalsIgnoreCase(benchmarkVersion.trim())) {
+            return false;
+        }
+        if (cpuCores <= 0 || totalMemory <= 0) {
+            return false;
+        }
+        return isValidScore(overallScore) &&
+                isValidScore(cryptoScore) &&
+                isValidScore(computationalScore) &&
+                isValidScore(memoryScore) &&
+                isValidScore(efficiencyScore) &&
+                isValidScore(stabilityScore) &&
+                isValidScore(multiThreadingScore);
+    }
+
+    private static boolean isValidScore(int score) {
+        return score >= 0 && score <= 100;
+    }
+
+    private static boolean isBlank(String value) {
+        return value == null || value.trim().isEmpty();
+    }
+
     // Historical tracking methods
     public void saveToHistory(Context context) {
+        saveToHistory(context, true);
+    }
+
+    public void saveToHistory(Context context, boolean uploadRemote) {
+        if (!isValidForUpload()) {
+            Log.e(TAG, "Refusing to save or upload incomplete benchmark run (missing timings or metadata)");
+            return;
+        }
+
         long localId = -1;
         String clientRunId = ensureClientRunId();
         if (clientDeviceId == null && context != null) {
@@ -962,38 +990,56 @@ public class PerformanceMetrics {
         try {
             PerformanceDatabaseHelper dbHelper = PerformanceDatabaseHelper.getInstance(context);
             AdvancedMetrics advancedMetrics = new AdvancedMetrics(context);
-            localId = dbHelper.insertBenchmarkResult(this, advancedMetrics, clientRunId, runType);
-            Log.d(TAG, "Benchmark results saved to local history with id: " + localId);
+            int initialSynced = uploadRemote ? 0 : -2;
+            localId = dbHelper.insertBenchmarkResult(this, advancedMetrics, clientRunId, getRunType(), initialSynced);
+            this.lastSavedLocally = (localId != -1);
+            if (localId != -1) {
+                Log.d(TAG, "Benchmark results saved to local history with id: " + localId);
+            } else {
+                Log.e(TAG, "insertBenchmarkResult returned -1; run was not saved to local history");
+            }
         } catch (Exception e) {
+            this.lastSavedLocally = false;
             Log.e(TAG, "Failed to save benchmark results to local history", e);
         }
 
-        // 2. Upload full runs to Cloudflare API (or enqueue sync on failure)
-        if ("full".equals(runType)) {
-            try {
-                BenchmarkApiClient apiClient = new BenchmarkApiClient();
-                BenchmarkApiClient.ApiResult apiResult = apiClient.uploadBenchmark(this, clientRunId);
-                if (apiResult.status == BenchmarkApiClient.ApiResultStatus.SUCCESS) {
-                    this.lastRemoteId = apiResult.remoteId;
-                    if (localId != -1) {
-                        PerformanceDatabaseHelper.getInstance(context).markRunSynced(localId, apiResult.remoteId);
-                    }
-                    Log.d(TAG, "Benchmark uploaded directly to Cloudflare API: " + apiResult.remoteId);
-                } else if (apiResult.status == BenchmarkApiClient.ApiResultStatus.PERMANENT_ERROR) {
-                    if (localId != -1) {
-                        PerformanceDatabaseHelper.getInstance(context).markRunPermanentFailure(localId);
-                    }
-                    Log.e(TAG, "Permanent error uploading benchmark: " + apiResult.errorMessage);
-                } else {
-                    Log.w(TAG, "Transient error uploading benchmark (" + apiResult.errorMessage + "), enqueuing sync worker");
-                    SyncBenchmarksWorker.enqueue(context);
+        // 2. Upload valid runs to Cloudflare API (or enqueue sync on failure if persisted locally)
+        if (!uploadRemote) {
+            Log.d(TAG, "Auto-upload disabled for runType=" + getRunType() + "; saved locally=" + lastSavedLocally);
+            return;
+        }
+
+        try {
+            BenchmarkApiClient apiClient = new BenchmarkApiClient();
+            BenchmarkApiClient.ApiResult apiResult = apiClient.uploadBenchmark(this, clientRunId);
+            if (apiResult.status == BenchmarkApiClient.ApiResultStatus.SUCCESS) {
+                this.lastRemoteId = apiResult.remoteId;
+                PerformanceDatabaseHelper dbHelper = PerformanceDatabaseHelper.getInstance(context);
+                if (localId != -1) {
+                    dbHelper.markRunSynced(localId, apiResult.remoteId);
                 }
-            } catch (Exception e) {
+                Log.d(TAG, "Benchmark uploaded directly to Cloudflare API: " + apiResult.remoteId);
+                // Connectivity & auth succeeded; clear any auth cooldowns and drain pending/deferred runs.
+                dbHelper.clearAuthRetryBackoff();
+                SyncBenchmarksWorker.enqueueIfPending(context);
+            } else if (apiResult.status == BenchmarkApiClient.ApiResultStatus.PERMANENT_ERROR) {
+                if (localId != -1) {
+                    PerformanceDatabaseHelper.getInstance(context).markRunPermanentFailure(localId);
+                }
+                Log.e(TAG, "Permanent error uploading benchmark: " + apiResult.errorMessage);
+            } else if (localId != -1) {
+                Log.w(TAG, "Transient error uploading benchmark (" + apiResult.errorMessage + "), enqueuing sync worker");
+                SyncBenchmarksWorker.enqueue(context);
+            } else {
+                Log.e(TAG, "Transient error uploading unpersisted benchmark (" + apiResult.errorMessage + "); cannot enqueue sync worker");
+            }
+        } catch (Exception e) {
+            if (localId != -1) {
                 Log.e(TAG, "Failed to upload benchmark directly, enqueuing sync worker", e);
                 SyncBenchmarksWorker.enqueue(context);
+            } else {
+                Log.e(TAG, "Failed to upload unpersisted benchmark directly; cannot enqueue sync worker", e);
             }
-        } else {
-            Log.d(TAG, "Skipping remote API upload for non-full run: " + runType);
         }
     }
 
@@ -1074,6 +1120,7 @@ public class PerformanceMetrics {
     public void setClientDeviceId(String clientDeviceId) { this.clientDeviceId = clientDeviceId; }
     public String getClientRunId() { return lastClientRunId; }
     public String getRemoteId() { return lastRemoteId; }
+    public boolean isSavedLocally() { return lastSavedLocally; }
     public String getWebRunId() {
         return (lastRemoteId != null && !lastRemoteId.trim().isEmpty()) ? lastRemoteId : lastClientRunId;
     }

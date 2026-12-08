@@ -61,21 +61,17 @@ import net.dotevolve.benchmark.core.PerformanceMetrics
 import net.dotevolve.benchmark.data.model.BenchmarkResult
 import net.dotevolve.benchmark.data.model.DeviceStatistics
 import net.dotevolve.benchmark.data.model.PerformanceTrend
+import net.dotevolve.benchmark.settings.BenchmarkSettings
 
 class HistoryActivity : ComponentActivity() {
+
+    private var isDarkMode by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         val deviceModel = Build.MODEL
-
-        val prefs = getSharedPreferences("settings", MODE_PRIVATE)
-        val isDarkMode = if (prefs.contains("dark_mode")) {
-            prefs.getBoolean("dark_mode", false)
-        } else {
-            val nightMode = resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK
-            nightMode == android.content.res.Configuration.UI_MODE_NIGHT_YES
-        }
+        isDarkMode = BenchmarkSettings.isDarkThemeEffective(this)
 
         setContent {
             BenchmarkTheme(darkTheme = isDarkMode) {
@@ -91,6 +87,11 @@ class HistoryActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        isDarkMode = BenchmarkSettings.isDarkThemeEffective(this)
     }
 }
 

@@ -1,6 +1,7 @@
 package net.dotevolve.benchmark.core;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
@@ -180,6 +181,41 @@ public class PerformanceMetricsTest {
         metrics.resetForNewRun();
         metrics.endAesTiming();
         assertEquals(0L, metrics.getAesTotalTime());
+    }
+
+    @Test
+    public void isValidForUpload_rejectsMissingTimingsAndLegacyRunType() {
+        PerformanceMetrics metrics = new PerformanceMetrics();
+        metrics.setTimingsForTest(1_000_000_000L, 500_000_000L, 500_000_000L, 30_000_000L,
+                150_000_000L, 15_000_000L, 400_000_000L, 20_000_000L,
+                144L * 1024L * 1024L, 250_000_000L, 8);
+        metrics.calculateScores();
+        metrics.setRunType("scheduled");
+        assertTrue(metrics.hasAllRequiredTimings());
+        assertTrue(metrics.isValidForUpload());
+
+        metrics.setRunType("legacy");
+        assertFalse(metrics.isValidForUpload());
+
+        metrics.setRunType("full");
+        metrics.setTimingsForTest(1_000_000_000L, 500_000_000L, 0L, 30_000_000L,
+                150_000_000L, 15_000_000L, 400_000_000L, 20_000_000L,
+                144L * 1024L * 1024L, 250_000_000L, 8);
+        assertFalse(metrics.hasAllRequiredTimings());
+        assertFalse(metrics.isValidForUpload());
+    }
+
+    @Test
+    public void missingTimings_scoreZeroInsteadOfFallback() {
+        PerformanceMetrics metrics = new PerformanceMetrics();
+        metrics.calculateScores();
+        assertEquals(0, metrics.getOverallScore());
+        assertEquals(0, metrics.getCryptoScore());
+        assertEquals(0, metrics.getComputationalScore());
+        assertEquals(0, metrics.getMemoryScore());
+        assertEquals(0, metrics.getEfficiencyScore());
+        assertEquals(0, metrics.getStabilityScore());
+        assertEquals(0, metrics.getMultiThreadingScore());
     }
 
     private static void addUniformSamples(PerformanceMetrics metrics, long base, long jitter) {

@@ -25,7 +25,7 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
     
     private static final String TAG = "PerformanceDB";
     private static final String DATABASE_NAME = "benchmark_performance.db";
-    private static final int DATABASE_VERSION = 5;
+    private static final int DATABASE_VERSION = 8;
     
     // Table names
     private static final String TABLE_BENCHMARKS = "benchmarks";
@@ -47,6 +47,8 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
     private static final String COLUMN_RUN_TYPE = "run_type";
     private static final String COLUMN_SYNCED = "synced";
     private static final String COLUMN_REMOTE_ID = "remote_id";
+    private static final String COLUMN_AUTH_FAILURE_COUNT = "auth_failure_count";
+    private static final String COLUMN_AUTH_RETRY_AFTER = "auth_retry_after";
     
     // Performance scores
     private static final String COLUMN_OVERALL_SCORE = "overall_score";
@@ -132,6 +134,30 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
             db.execSQL("ALTER TABLE " + TABLE_BENCHMARKS + " ADD COLUMN " + COLUMN_DEVICE_MANUFACTURER + " TEXT");
             db.execSQL("ALTER TABLE " + TABLE_BENCHMARKS + " ADD COLUMN " + COLUMN_DEVICE_BRAND + " TEXT");
         }
+        if (oldVersion < 6) {
+            int deleted = db.delete(
+                    TABLE_BENCHMARKS,
+                    COLUMN_RUN_TYPE + " = 'legacy' OR " +
+                            COLUMN_SHA1_TIME + " <= 0 OR " +
+                            COLUMN_MD5_TIME + " <= 0 OR " +
+                            COLUMN_AES_TIME + " <= 0 OR " +
+                            COLUMN_LOOP_TIME + " <= 0 OR " +
+                            COLUMN_MATRIX_TIME + " <= 0 OR " +
+                            COLUMN_SORT_TIME + " <= 0 OR " +
+                            COLUMN_COMPRESSION_TIME + " <= 0 OR " +
+                            COLUMN_MEMORY_BANDWIDTH_TIME + " <= 0 OR " +
+                            COLUMN_MULTI_THREAD_TIME + " <= 0",
+                    null
+            );
+            Log.d(TAG, "Removed " + deleted + " legacy/incomplete benchmark rows during v6 upgrade");
+            rebuildDerivedTables(db);
+        }
+        if (oldVersion < 7) {
+            db.execSQL("ALTER TABLE " + TABLE_BENCHMARKS + " ADD COLUMN " + COLUMN_AUTH_FAILURE_COUNT + " INTEGER NOT NULL DEFAULT 0");
+        }
+        if (oldVersion < 8) {
+            db.execSQL("ALTER TABLE " + TABLE_BENCHMARKS + " ADD COLUMN " + COLUMN_AUTH_RETRY_AFTER + " INTEGER NOT NULL DEFAULT 0");
+        }
     }
     
     private void createBenchmarksTable(SQLiteDatabase db) {
@@ -150,6 +176,8 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
                 COLUMN_RUN_TYPE + " TEXT NOT NULL DEFAULT 'full', " +
                 COLUMN_SYNCED + " INTEGER NOT NULL DEFAULT 0, " +
                 COLUMN_REMOTE_ID + " TEXT, " +
+                COLUMN_AUTH_FAILURE_COUNT + " INTEGER NOT NULL DEFAULT 0, " +
+                COLUMN_AUTH_RETRY_AFTER + " INTEGER NOT NULL DEFAULT 0, " +
                 COLUMN_OVERALL_SCORE + " INTEGER NOT NULL, " +
                 COLUMN_CRYPTO_SCORE + " INTEGER, " +
                 COLUMN_EFFICIENCY_SCORE + " INTEGER, " +
@@ -211,6 +239,10 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
     }
 
     public long insertBenchmarkResult(PerformanceMetrics metrics, AdvancedMetrics advancedMetrics, String clientRunId, String runType) {
+        return insertBenchmarkResult(metrics, advancedMetrics, clientRunId, runType, 0);
+    }
+
+    public long insertBenchmarkResult(PerformanceMetrics metrics, AdvancedMetrics advancedMetrics, String clientRunId, String runType, int initialSynced) {
         SQLiteDatabase db = this.getWritableDatabase();
         ContentValues values = new ContentValues();
         
@@ -229,8 +261,11 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
                 ? clientRunId
                 : java.util.UUID.randomUUID().toString();
         values.put(COLUMN_CLIENT_RUN_ID, effectiveClientRunId);
-        values.put(COLUMN_RUN_TYPE, runType != null ? runType : "full");
-        values.put(COLUMN_SYNCED, 0);
+        String effectiveRunType = ("scheduled".equals(runType) || "full".equals(runType)) ? runType : "full";
+        values.put(COLUMN_RUN_TYPE, effectiveRunType);
+        values.put(COLUMN_SYNCED, initialSynced);
+        values.put(COLUMN_AUTH_FAILURE_COUNT, 0);
+        values.put(COLUMN_AUTH_RETRY_AFTER, 0L);
         
         values.put(COLUMN_OVERALL_SCORE, metrics.getOverallScore());
         values.put(COLUMN_CRYPTO_SCORE, metrics.getCryptoScore());
@@ -259,30 +294,66 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
             values.put(COLUMN_BACKGROUND_APPS, advancedMetrics.getBackgroundAppsCount());
         }
         
-        long result = db.insert(TABLE_BENCHMARKS, null, values);
-        
-        if (result != -1) {
-            updateDeviceInfo(metrics.getDeviceModel(), timestamp, metrics.getOverallScore());
-            updatePerformanceTrends(metrics.getDeviceModel(), timestamp, metrics.getOverallScore());
+        db.beginTransaction();
+        try {
+            long result = db.insert(TABLE_BENCHMARKS, null, values);
+
+            if (result != -1) {
+                updateDeviceInfo(db, metrics.getDeviceModel(), timestamp, metrics.getOverallScore());
+                updatePerformanceTrends(db, metrics.getDeviceModel(), timestamp, metrics.getOverallScore());
+            }
+            db.setTransactionSuccessful();
+            return result;
+        } finally {
+            db.endTransaction();
         }
-        return result;
+    }
+
+    public boolean hasPendingSyncRuns() {
+        SQLiteDatabase db = this.getReadableDatabase();
+        String nowStr = String.valueOf(System.currentTimeMillis());
+        String query = "SELECT 1 FROM " + TABLE_BENCHMARKS +
+                " WHERE " + COLUMN_SYNCED + " = 0" +
+                " AND " + COLUMN_RUN_TYPE + " IN ('full', 'scheduled')" +
+                " AND (" + COLUMN_AUTH_RETRY_AFTER + " IS NULL OR " + COLUMN_AUTH_RETRY_AFTER + " <= ?)" +
+                " LIMIT 1";
+        try (Cursor cursor = db.rawQuery(query, new String[]{nowStr})) {
+            return cursor.moveToFirst();
+        }
     }
 
     public List<BenchmarkResult> getPendingSyncRuns(int limit) {
+        return getPendingSyncRunsBefore(limit, -1L, -1L);
+    }
+
+    public List<BenchmarkResult> getPendingSyncRunsBefore(int limit, long beforeTimestamp, long beforeId) {
         List<BenchmarkResult> results = new ArrayList<>();
         SQLiteDatabase db = this.getReadableDatabase();
         String limitClause = limit > 0 ? " LIMIT " + limit : "";
-        String query = "SELECT * FROM " + TABLE_BENCHMARKS +
-                      " WHERE " + COLUMN_SYNCED + " = 0 AND " + COLUMN_RUN_TYPE + " = 'full'" +
-                      " ORDER BY " + COLUMN_TIMESTAMP + " ASC" + limitClause;
-
-        Cursor cursor = db.rawQuery(query, null);
-        if (cursor.moveToFirst()) {
-            do {
-                results.add(createBenchmarkResultFromCursor(cursor));
-            } while (cursor.moveToNext());
+        List<String> args = new ArrayList<>();
+        StringBuilder query = new StringBuilder("SELECT * FROM ")
+                .append(TABLE_BENCHMARKS)
+                .append(" WHERE ").append(COLUMN_SYNCED).append(" = 0")
+                .append(" AND ").append(COLUMN_RUN_TYPE).append(" IN ('full', 'scheduled')")
+                .append(" AND (").append(COLUMN_AUTH_RETRY_AFTER).append(" IS NULL OR ")
+                .append(COLUMN_AUTH_RETRY_AFTER).append(" <= ?)");
+        args.add(String.valueOf(System.currentTimeMillis()));
+        if (beforeId > 0L) {
+            query.append(" AND (").append(COLUMN_TIMESTAMP).append(" < ? OR (")
+                    .append(COLUMN_TIMESTAMP).append(" = ? AND ").append(COLUMN_ID).append(" < ?))");
+            args.add(String.valueOf(beforeTimestamp));
+            args.add(String.valueOf(beforeTimestamp));
+            args.add(String.valueOf(beforeId));
         }
-        cursor.close();
+        query.append(" ORDER BY ").append(COLUMN_TIMESTAMP).append(" DESC, ")
+                .append(COLUMN_ID).append(" DESC")
+                .append(limitClause);
+
+        try (Cursor cursor = db.rawQuery(query.toString(), args.toArray(new String[0]))) {
+            while (cursor.moveToNext()) {
+                results.add(createBenchmarkResultFromCursor(cursor));
+            }
+        }
         return results;
     }
 
@@ -291,7 +362,55 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
         ContentValues values = new ContentValues();
         values.put(COLUMN_SYNCED, 1);
         values.put(COLUMN_REMOTE_ID, remoteId);
+        values.put(COLUMN_AUTH_FAILURE_COUNT, 0);
+        values.put(COLUMN_AUTH_RETRY_AFTER, 0L);
         db.update(TABLE_BENCHMARKS, values, COLUMN_ID + " = ?", new String[]{String.valueOf(localId)});
+    }
+
+    public int incrementAuthFailureCount(long localId) {
+        SQLiteDatabase db = this.getWritableDatabase();
+        db.beginTransaction();
+        try {
+            db.execSQL(
+                    "UPDATE " + TABLE_BENCHMARKS +
+                            " SET " + COLUMN_AUTH_FAILURE_COUNT + " = COALESCE(" + COLUMN_AUTH_FAILURE_COUNT + ", 0) + 1" +
+                            " WHERE " + COLUMN_ID + " = ?",
+                    new Object[]{localId}
+            );
+            int updatedCount = 0;
+            try (Cursor cursor = db.rawQuery(
+                    "SELECT " + COLUMN_AUTH_FAILURE_COUNT + " FROM " + TABLE_BENCHMARKS +
+                            " WHERE " + COLUMN_ID + " = ?",
+                    new String[]{String.valueOf(localId)})) {
+                if (cursor.moveToFirst() && !cursor.isNull(0)) {
+                    updatedCount = cursor.getInt(0);
+                }
+            }
+            db.setTransactionSuccessful();
+            return updatedCount;
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    public void deferAuthRetry(long localId, long retryAfterTimestampMs) {
+        SQLiteDatabase db = this.getWritableDatabase();
+        ContentValues values = new ContentValues();
+        values.put(COLUMN_AUTH_RETRY_AFTER, retryAfterTimestampMs);
+        db.update(TABLE_BENCHMARKS, values, COLUMN_ID + " = ?", new String[]{String.valueOf(localId)});
+    }
+
+    public void clearAuthRetryBackoff() {
+        SQLiteDatabase db = this.getWritableDatabase();
+        ContentValues values = new ContentValues();
+        values.put(COLUMN_AUTH_RETRY_AFTER, 0L);
+        values.put(COLUMN_AUTH_FAILURE_COUNT, 0);
+        db.update(
+                TABLE_BENCHMARKS,
+                values,
+                COLUMN_SYNCED + " = 0 AND (" + COLUMN_AUTH_RETRY_AFTER + " > 0 OR " + COLUMN_AUTH_FAILURE_COUNT + " > 0)",
+                null
+        );
     }
 
     public void markRunPermanentFailure(long localId) {
@@ -396,10 +515,27 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
         return stats;
     }
     
+    private void rebuildDerivedTables(SQLiteDatabase db) {
+        db.delete(TABLE_DEVICE_INFO, null, null);
+        db.delete(TABLE_PERFORMANCE_TRENDS, null, null);
+        String query = "SELECT " + COLUMN_DEVICE_MODEL + ", " + COLUMN_TIMESTAMP + ", " + COLUMN_OVERALL_SCORE +
+                " FROM " + TABLE_BENCHMARKS +
+                " ORDER BY " + COLUMN_TIMESTAMP + " ASC";
+        try (Cursor cursor = db.rawQuery(query, null)) {
+            while (cursor.moveToNext()) {
+                String model = cursor.getString(0);
+                long ts = cursor.getLong(1);
+                int score = cursor.getInt(2);
+                if (model != null && !model.isEmpty()) {
+                    updateDeviceInfo(db, model, ts, score);
+                    updatePerformanceTrends(db, model, ts, score);
+                }
+            }
+        }
+    }
+
     // Update device info
-    private void updateDeviceInfo(String deviceModel, long timestamp, int score) {
-        SQLiteDatabase db = this.getWritableDatabase();
-        
+    private void updateDeviceInfo(SQLiteDatabase db, String deviceModel, long timestamp, int score) {
         // Check if device exists
         String query = "SELECT * FROM " + TABLE_DEVICE_INFO + 
                       " WHERE " + COLUMN_DEVICE_MODEL + " = ?";
@@ -436,11 +572,9 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
     }
     
     // Update performance trends (simplified - would need more complex logic for real trends)
-    private void updatePerformanceTrends(String deviceModel, long timestamp, int score) {
+    private void updatePerformanceTrends(SQLiteDatabase db, String deviceModel, long timestamp, int score) {
         // This is a simplified implementation
         // In a real app, you'd want more sophisticated trend analysis
-        SQLiteDatabase db = this.getWritableDatabase();
-
         SimpleDateFormat sdf = new java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US);
         String date = sdf.format(new Date(timestamp));
         
@@ -554,6 +688,14 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
         int remoteIdIdx = cursor.getColumnIndex(COLUMN_REMOTE_ID);
         if (remoteIdIdx != -1 && !cursor.isNull(remoteIdIdx)) {
             result.setRemoteId(cursor.getString(remoteIdIdx));
+        }
+        int authFailureIdx = cursor.getColumnIndex(COLUMN_AUTH_FAILURE_COUNT);
+        if (authFailureIdx != -1 && !cursor.isNull(authFailureIdx)) {
+            result.setAuthFailureCount(cursor.getInt(authFailureIdx));
+        }
+        int authRetryAfterIdx = cursor.getColumnIndex(COLUMN_AUTH_RETRY_AFTER);
+        if (authRetryAfterIdx != -1 && !cursor.isNull(authRetryAfterIdx)) {
+            result.setAuthRetryAfter(cursor.getLong(authRetryAfterIdx));
         }
         
         return result;

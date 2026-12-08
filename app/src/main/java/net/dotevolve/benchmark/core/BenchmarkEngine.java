@@ -85,9 +85,14 @@ public class BenchmarkEngine {
     }
 
     public void runComprehensiveBenchmark() {
-        logDebug("Starting comprehensive benchmark...");
+        runComprehensiveBenchmark("full");
+    }
+
+    public void runComprehensiveBenchmark(String runType) {
+        String normalizedRunType = "scheduled".equals(runType) ? "scheduled" : "full";
+        logDebug("Starting comprehensive benchmark (runType=" + normalizedRunType + ")...");
         metrics.resetForNewRun();
-        metrics.setRunType("full");
+        metrics.setRunType(normalizedRunType);
         currentProgress.set(0);
 
         try {
@@ -652,24 +657,6 @@ public class BenchmarkEngine {
         }
 
         logDebug("Progress: " + progress + "% - " + currentTest);
-    }
-
-    // Legacy methods for backward compatibility
-    public void runLegacyBenchmark() {
-        logDebug("Running legacy benchmark...");
-        metrics.resetForNewRun();
-        metrics.setRunType("legacy");
-        runWarmup();
-
-        // Run only SHA-512 and MD5 for backward compatibility
-        runSha1Benchmark();
-        runMd5Benchmark();
-
-        metrics.calculateScores();
-
-        if (progressCallback != null) {
-            progressCallback.onBenchmarkComplete(metrics);
-        }
     }
 
     // Getters
