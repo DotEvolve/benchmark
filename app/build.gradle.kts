@@ -20,12 +20,26 @@ android {
         }
     }
 
+    val properties = Properties()
+    val localPropertiesFile = rootProject.file("local.properties")
+    if (localPropertiesFile.exists()) {
+        properties.load(localPropertiesFile.inputStream())
+    }
+
+    val ciVersionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull()
+        ?: System.getenv("VERSION_CODE")?.toIntOrNull()
+    val resolvedVersionCode = ciVersionCode ?: 28
+    val resolvedVersionName = (project.findProperty("versionName") as String?)
+        ?.takeIf { it.isNotBlank() }
+        ?: System.getenv("VERSION_NAME")?.takeIf { it.isNotBlank() }
+        ?: resolvedVersionCode.toString()
+
     defaultConfig {
         applicationId = "net.dotevolve.benchmark"
         minSdk = 24
         targetSdk = 37
-        versionCode = 28
-        versionName = "28"
+        versionCode = resolvedVersionCode
+        versionName = resolvedVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         
@@ -35,10 +49,29 @@ android {
         }
     }
 
-    val properties = Properties()
-    val localPropertiesFile = rootProject.file("local.properties")
-    if (localPropertiesFile.exists()) {
-        properties.load(localPropertiesFile.inputStream())
+    val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+        ?: properties.getProperty("signing.keystorePath")
+    val keystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+        ?: properties.getProperty("signing.keystorePassword")
+    val keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+        ?: properties.getProperty("signing.keyAlias")
+    val keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+        ?: properties.getProperty("signing.keyPassword")
+    val keystoreFile = keystorePath?.takeIf { it.isNotBlank() }?.let { rootProject.file(it) }
+    val hasReleaseSigning = (keystoreFile?.exists() == true) &&
+        !keystorePassword.isNullOrBlank() &&
+        !keyAlias.isNullOrBlank() &&
+        !keyPassword.isNullOrBlank()
+
+    signingConfigs {
+        create("release") {
+            if (hasReleaseSigning) {
+                storeFile = keystoreFile
+                storePassword = keystorePassword
+                this.keyAlias = keyAlias
+                this.keyPassword = keyPassword
+            }
+        }
     }
 
     val defaultReleaseApiBaseUrl = "https://benchmark.dotevolve.net"
@@ -68,7 +101,11 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
         debug {
             applicationIdSuffix = ".debug"
