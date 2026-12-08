@@ -4,6 +4,8 @@ import android.content.Context;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import androidx.annotation.VisibleForTesting;
 import androidx.work.Constraints;
 import androidx.work.ExistingPeriodicWorkPolicy;
 import androidx.work.NetworkType;
@@ -26,6 +28,27 @@ public class ScheduledBenchmarkWorker extends Worker {
 
     public static final String UNIQUE_WORK_NAME = "daily_benchmark_work";
     private static final String TAG = "BenchmarkWorker";
+
+    @VisibleForTesting
+    static final int MAX_SAVE_RETRY_ATTEMPTS = 2;
+
+    @VisibleForTesting
+    enum RunOutcomeType {
+        SUCCESS,
+        RETRY,
+        FAILURE
+    }
+
+    @VisibleForTesting
+    static final class RunOutcome {
+        final RunOutcomeType type;
+        final String statusMessage;
+
+        RunOutcome(RunOutcomeType type, String statusMessage) {
+            this.type = type;
+            this.statusMessage = statusMessage;
+        }
+    }
 
     public ScheduledBenchmarkWorker(@NonNull Context context, @NonNull WorkerParameters params) {
         super(context, params);
@@ -58,18 +81,29 @@ public class ScheduledBenchmarkWorker extends Worker {
             boolean uploadEnabled = BenchmarkSettings.isScheduleUploadEnabled(context);
             metrics.saveToHistory(context, uploadEnabled);
 
-            String status;
-            if (!uploadEnabled) {
-                status = "Saved locally (" + metrics.getOverallScore() + "/100)";
-            } else if (metrics.getRemoteId() != null && !metrics.getRemoteId().isEmpty()) {
-                status = "Uploaded (" + metrics.getOverallScore() + "/100)";
-            } else {
-                status = "Queued for upload (" + metrics.getOverallScore() + "/100)";
-            }
-            BenchmarkSettings.recordScheduledRunOutcome(context, System.currentTimeMillis(), status);
+            RunOutcome outcome = resolveSaveOutcome(
+                    uploadEnabled,
+                    metrics.isSavedLocally(),
+                    metrics.getRemoteId(),
+                    metrics.getOverallScore(),
+                    getRunAttemptCount()
+            );
+            BenchmarkSettings.recordScheduledRunOutcome(context, System.currentTimeMillis(), outcome.statusMessage);
 
-            Log.d(TAG, "Scheduled benchmark completed: " + status);
-            return Result.success();
+            return switch (outcome.type) {
+                case RETRY -> {
+                    Log.w(TAG, "Scheduled benchmark persistence failed; scheduling retry: " + outcome.statusMessage);
+                    yield Result.retry();
+                }
+                case FAILURE -> {
+                    Log.e(TAG, "Scheduled benchmark persistence failed permanently after retries: " + outcome.statusMessage);
+                    yield Result.failure();
+                }
+                case SUCCESS -> {
+                    Log.d(TAG, "Scheduled benchmark completed: " + outcome.statusMessage);
+                    yield Result.success();
+                }
+            };
         } catch (Exception e) {
             Log.e(TAG, "Scheduled benchmark failed", e);
             BenchmarkSettings.recordScheduledRunOutcome(
@@ -79,6 +113,35 @@ public class ScheduledBenchmarkWorker extends Worker {
             );
             return Result.retry();
         }
+    }
+
+    @VisibleForTesting
+    static RunOutcome resolveSaveOutcome(
+            boolean uploadEnabled,
+            boolean savedLocally,
+            @Nullable String remoteId,
+            int overallScore,
+            int runAttemptCount
+    ) {
+        boolean hasRemoteId = uploadEnabled && remoteId != null && !remoteId.trim().isEmpty();
+        if (hasRemoteId) {
+            String status = savedLocally
+                    ? "Uploaded (" + overallScore + "/100)"
+                    : "Uploaded (local save failed) (" + overallScore + "/100)";
+            return new RunOutcome(RunOutcomeType.SUCCESS, status);
+        }
+
+        if (!savedLocally) {
+            if (runAttemptCount < MAX_SAVE_RETRY_ATTEMPTS) {
+                return new RunOutcome(RunOutcomeType.RETRY, "Save failed (retry scheduled)");
+            }
+            return new RunOutcome(RunOutcomeType.FAILURE, "Save failed (storage/DB error)");
+        }
+
+        String status = uploadEnabled
+                ? "Queued for upload (" + overallScore + "/100)"
+                : "Saved locally (" + overallScore + "/100)";
+        return new RunOutcome(RunOutcomeType.SUCCESS, status);
     }
 
     public static void syncScheduleFromPreferences(@NonNull Context context) {
