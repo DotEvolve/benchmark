@@ -4,10 +4,18 @@ on:
   pull_request:
     branches: [ "master", "dev" ]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
 jobs:
   build-and-verify:
     name: Build, Test & Lint
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
     - name: Checkout repository
@@ -25,10 +33,13 @@ jobs:
     - name: Decode google-services.json
       env:
         GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
-      run: echo $GOOGLE_SERVICES_JSON | base64 -d > app/google-services.json || true
+      run: |
+        if [ -n "$GOOGLE_SERVICES_JSON" ]; then
+          printf '%s' "$GOOGLE_SERVICES_JSON" | base64 -d > app/google-services.json
+        fi
 
     - name: Grant execute permission for gradlew
       run: chmod +x gradlew
 
     - name: Build, Test, and Lint
-      run: ./gradlew assembleDebug testDebugUnitTest lintDebug --parallel --stacktrace -Dorg.gradle.jvmargs="-Xmx4g -XX:+UseG1GC"
+      run: ./gradlew assembleDebug testDebugUnitTest lintDebug --parallel --stacktrace -Dorg.gradle.jvmargs="-Xmx4g -XX:+UseG1GC -Dfile.encoding=UTF-8" -Dkotlin.daemon.jvmargs="-Xmx2g"
