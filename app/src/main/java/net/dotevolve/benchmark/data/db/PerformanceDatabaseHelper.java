@@ -229,6 +229,10 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
     }
 
     public long insertBenchmarkResult(PerformanceMetrics metrics, AdvancedMetrics advancedMetrics, String clientRunId, String runType) {
+        return insertBenchmarkResult(metrics, advancedMetrics, clientRunId, runType, 0);
+    }
+
+    public long insertBenchmarkResult(PerformanceMetrics metrics, AdvancedMetrics advancedMetrics, String clientRunId, String runType, int initialSynced) {
         SQLiteDatabase db = this.getWritableDatabase();
         ContentValues values = new ContentValues();
         
@@ -249,7 +253,7 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
         values.put(COLUMN_CLIENT_RUN_ID, effectiveClientRunId);
         String effectiveRunType = ("scheduled".equals(runType) || "full".equals(runType)) ? runType : "full";
         values.put(COLUMN_RUN_TYPE, effectiveRunType);
-        values.put(COLUMN_SYNCED, 0);
+        values.put(COLUMN_SYNCED, initialSynced);
         
         values.put(COLUMN_OVERALL_SCORE, metrics.getOverallScore());
         values.put(COLUMN_CRYPTO_SCORE, metrics.getCryptoScore());
@@ -278,13 +282,19 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
             values.put(COLUMN_BACKGROUND_APPS, advancedMetrics.getBackgroundAppsCount());
         }
         
-        long result = db.insert(TABLE_BENCHMARKS, null, values);
-        
-        if (result != -1) {
-            updateDeviceInfo(db, metrics.getDeviceModel(), timestamp, metrics.getOverallScore());
-            updatePerformanceTrends(db, metrics.getDeviceModel(), timestamp, metrics.getOverallScore());
+        db.beginTransaction();
+        try {
+            long result = db.insert(TABLE_BENCHMARKS, null, values);
+
+            if (result != -1) {
+                updateDeviceInfo(db, metrics.getDeviceModel(), timestamp, metrics.getOverallScore());
+                updatePerformanceTrends(db, metrics.getDeviceModel(), timestamp, metrics.getOverallScore());
+            }
+            db.setTransactionSuccessful();
+            return result;
+        } finally {
+            db.endTransaction();
         }
-        return result;
     }
 
     public List<BenchmarkResult> getPendingSyncRuns(int limit) {
@@ -317,13 +327,6 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
         SQLiteDatabase db = this.getWritableDatabase();
         ContentValues values = new ContentValues();
         values.put(COLUMN_SYNCED, -1);
-        db.update(TABLE_BENCHMARKS, values, COLUMN_ID + " = ?", new String[]{String.valueOf(localId)});
-    }
-
-    public void markRunLocalOnly(long localId) {
-        SQLiteDatabase db = this.getWritableDatabase();
-        ContentValues values = new ContentValues();
-        values.put(COLUMN_SYNCED, -2);
         db.update(TABLE_BENCHMARKS, values, COLUMN_ID + " = ?", new String[]{String.valueOf(localId)});
     }
 

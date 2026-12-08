@@ -988,10 +988,8 @@ public class PerformanceMetrics {
         try {
             PerformanceDatabaseHelper dbHelper = PerformanceDatabaseHelper.getInstance(context);
             AdvancedMetrics advancedMetrics = new AdvancedMetrics(context);
-            localId = dbHelper.insertBenchmarkResult(this, advancedMetrics, clientRunId, getRunType());
-            if (localId != -1 && !uploadRemote) {
-                dbHelper.markRunLocalOnly(localId);
-            }
+            int initialSynced = uploadRemote ? 0 : -2;
+            localId = dbHelper.insertBenchmarkResult(this, advancedMetrics, clientRunId, getRunType(), initialSynced);
             Log.d(TAG, "Benchmark results saved to local history with id: " + localId);
         } catch (Exception e) {
             Log.e(TAG, "Failed to save benchmark results to local history", e);
