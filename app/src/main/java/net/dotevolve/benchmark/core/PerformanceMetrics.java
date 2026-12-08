@@ -1018,6 +1018,8 @@ public class PerformanceMetrics {
                     PerformanceDatabaseHelper.getInstance(context).markRunSynced(localId, apiResult.remoteId);
                 }
                 Log.d(TAG, "Benchmark uploaded directly to Cloudflare API: " + apiResult.remoteId);
+                // Connectivity is working; drain any older pending/stranded runs in the background.
+                SyncBenchmarksWorker.enqueueIfPending(context);
             } else if (apiResult.status == BenchmarkApiClient.ApiResultStatus.PERMANENT_ERROR) {
                 if (localId != -1) {
                     PerformanceDatabaseHelper.getInstance(context).markRunPermanentFailure(localId);

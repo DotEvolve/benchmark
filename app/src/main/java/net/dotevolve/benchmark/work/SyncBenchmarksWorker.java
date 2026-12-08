@@ -5,6 +5,7 @@ import android.os.Build;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 import androidx.annotation.VisibleForTesting;
 import androidx.work.BackoffPolicy;
 import androidx.work.Constraints;
@@ -32,10 +33,49 @@ public class SyncBenchmarksWorker extends Worker {
     private static final String TAG = "SyncBenchmarksWorker";
 
     @VisibleForTesting
+    static final int BATCH_SIZE = 10;
+
+    @VisibleForTesting
     static final int MAX_401_RETRY_ATTEMPT = 2;
 
     @VisibleForTesting
     static final int MAX_TRANSIENT_RETRY_ATTEMPTS = 5;
+
+    @VisibleForTesting
+    static final int MAX_TRANSIENT_ERRORS_PER_RUN = 20;
+
+    @VisibleForTesting
+    static final long BACKOFF_DELAY_MINUTES = 2L;
+
+    @VisibleForTesting
+    enum SyncOutcome {
+        SUCCESS,
+        RETRY,
+        FAILURE
+    }
+
+    @VisibleForTesting
+    interface SyncStore {
+        List<BenchmarkResult> getPendingSyncRunsBefore(int limit, long beforeTimestamp, long beforeId);
+        void updateClientRunId(long localId, String clientRunId);
+        void markRunSynced(long localId, String remoteId);
+        void markRunPermanentFailure(long localId);
+    }
+
+    @VisibleForTesting
+    interface SyncUploader {
+        BenchmarkApiClient.ApiResult upload(BenchmarkResult result);
+    }
+
+    @VisibleForTesting
+    interface ResultEnricher {
+        void enrich(BenchmarkResult result, SyncStore store);
+    }
+
+    @VisibleForTesting
+    interface StopSignal {
+        boolean isStopped();
+    }
 
     public SyncBenchmarksWorker(@NonNull Context context, @NonNull WorkerParameters params) {
         super(context, params);
@@ -46,23 +86,35 @@ public class SyncBenchmarksWorker extends Worker {
     public Result doWork() {
         Context context = getApplicationContext();
         PerformanceDatabaseHelper dbHelper = PerformanceDatabaseHelper.getInstance(context);
-        List<BenchmarkResult> pending = dbHelper.getPendingSyncRuns(10);
-
-        if (pending == null || pending.isEmpty()) {
-            Log.d(TAG, "No pending benchmark runs to sync.");
-            return Result.success();
-        }
-
-        int attemptCount = getRunAttemptCount();
-        Log.d(TAG, "Attempting to sync " + pending.size() + " pending benchmark runs (attempt=" + attemptCount + ").");
         BenchmarkApiClient client = new BenchmarkApiClient();
-        boolean hasTransientError = false;
 
-        for (BenchmarkResult result : pending) {
+        SyncStore store = new SyncStore() {
+            @Override
+            public List<BenchmarkResult> getPendingSyncRunsBefore(int limit, long beforeTimestamp, long beforeId) {
+                return dbHelper.getPendingSyncRunsBefore(limit, beforeTimestamp, beforeId);
+            }
+
+            @Override
+            public void updateClientRunId(long localId, String clientRunId) {
+                dbHelper.updateClientRunId(localId, clientRunId);
+            }
+
+            @Override
+            public void markRunSynced(long localId, String remoteId) {
+                dbHelper.markRunSynced(localId, remoteId);
+            }
+
+            @Override
+            public void markRunPermanentFailure(long localId) {
+                dbHelper.markRunPermanentFailure(localId);
+            }
+        };
+
+        ResultEnricher enricher = (result, syncStore) -> {
             if (result.getClientRunId() == null || result.getClientRunId().trim().isEmpty()) {
                 String generatedId = java.util.UUID.randomUUID().toString();
                 result.setClientRunId(generatedId);
-                dbHelper.updateClientRunId(result.getId(), generatedId);
+                syncStore.updateClientRunId(result.getId(), generatedId);
             }
             if (result.getDeviceManufacturer() == null || result.getDeviceManufacturer().trim().isEmpty()) {
                 result.setDeviceManufacturer(Build.MANUFACTURER);
@@ -73,36 +125,116 @@ public class SyncBenchmarksWorker extends Worker {
             if (result.getClientDeviceId() == null || result.getClientDeviceId().trim().isEmpty()) {
                 result.setClientDeviceId(DeviceIdentityProvider.getOrCreateClientDeviceId(context));
             }
-            if (!BenchmarkApiClient.isValidResultForUpload(result)) {
-                dbHelper.markRunPermanentFailure(result.getId());
-                Log.e(TAG, "Skipping invalid/incomplete run " + result.getId() + " and marking permanent failure");
-                continue;
+        };
+
+        SyncOutcome outcome = processPendingRuns(
+                store,
+                client::uploadBenchmark,
+                enricher,
+                getRunAttemptCount(),
+                this::isStopped
+        );
+        return switch (outcome) {
+            case RETRY -> Result.retry();
+            case FAILURE -> Result.failure();
+            case SUCCESS -> Result.success();
+        };
+    }
+
+    @VisibleForTesting
+    static SyncOutcome processPendingRuns(
+            @NonNull SyncStore store,
+            @NonNull SyncUploader uploader,
+            @Nullable ResultEnricher enricher,
+            int attemptCount,
+            @Nullable StopSignal stopSignal
+    ) {
+        long cursorTimestamp = -1L;
+        long cursorId = -1L;
+        boolean hasTransientError = false;
+        int transientErrorCount = 0;
+        boolean stoppedEarly = false;
+        int totalProcessed = 0;
+
+        while (true) {
+            if (stopSignal != null && stopSignal.isStopped()) {
+                stoppedEarly = true;
+                break;
             }
-            BenchmarkApiClient.ApiResult apiResult = client.uploadBenchmark(result);
-            if (apiResult.status == BenchmarkApiClient.ApiResultStatus.SUCCESS) {
-                dbHelper.markRunSynced(result.getId(), apiResult.remoteId);
-                Log.d(TAG, "Successfully synced run " + result.getId() + " (remoteId=" + apiResult.remoteId + ")");
-            } else if (apiResult.status == BenchmarkApiClient.ApiResultStatus.PERMANENT_ERROR) {
-                dbHelper.markRunPermanentFailure(result.getId());
-                Log.e(TAG, "Permanent failure syncing run " + result.getId() + ": " + apiResult.errorMessage);
-            } else if (shouldMarkAuthErrorPermanent(apiResult.httpStatusCode, attemptCount)) {
-                dbHelper.markRunPermanentFailure(result.getId());
-                Log.e(TAG, "Persistent 401 App Check failure syncing run " + result.getId() +
-                        " after attempt " + attemptCount + "; marking permanent failure.");
-            } else {
-                hasTransientError = true;
-                Log.w(TAG, "Transient failure syncing run " + result.getId() + ": " + apiResult.errorMessage);
+
+            List<BenchmarkResult> batch = store.getPendingSyncRunsBefore(BATCH_SIZE, cursorTimestamp, cursorId);
+            if (batch == null || batch.isEmpty()) {
+                if (totalProcessed == 0) {
+                    logDebug("No pending benchmark runs to sync.");
+                }
+                break;
             }
+
+            logDebug("Attempting to sync batch of " + batch.size() +
+                    " pending benchmark runs (attempt=" + attemptCount + ", totalSoFar=" + totalProcessed + ").");
+
+            for (BenchmarkResult result : batch) {
+                if (stopSignal != null && stopSignal.isStopped()) {
+                    stoppedEarly = true;
+                    break;
+                }
+                totalProcessed++;
+                if (enricher != null) {
+                    enricher.enrich(result, store);
+                }
+                if (!BenchmarkApiClient.isValidResultForUpload(result)) {
+                    store.markRunPermanentFailure(result.getId());
+                    logError("Skipping invalid/incomplete run " + result.getId() + " and marking permanent failure", null);
+                    continue;
+                }
+                BenchmarkApiClient.ApiResult apiResult = uploader.upload(result);
+                if (apiResult.status == BenchmarkApiClient.ApiResultStatus.SUCCESS) {
+                    store.markRunSynced(result.getId(), apiResult.remoteId);
+                    logDebug("Successfully synced run " + result.getId() + " (remoteId=" + apiResult.remoteId + ")");
+                } else if (apiResult.status == BenchmarkApiClient.ApiResultStatus.PERMANENT_ERROR) {
+                    store.markRunPermanentFailure(result.getId());
+                    logError("Permanent failure syncing run " + result.getId() + ": " + apiResult.errorMessage, null);
+                } else if (shouldMarkAuthErrorPermanent(apiResult.httpStatusCode, attemptCount)) {
+                    store.markRunPermanentFailure(result.getId());
+                    logError("Persistent 401 App Check failure syncing run " + result.getId() +
+                            " after attempt " + attemptCount + "; marking permanent failure.", null);
+                } else {
+                    hasTransientError = true;
+                    transientErrorCount++;
+                    logWarn("Transient failure syncing run " + result.getId() + ": " + apiResult.errorMessage);
+                    if (transientErrorCount >= MAX_TRANSIENT_ERRORS_PER_RUN) {
+                        logWarn("Reached per-run transient error cap (" + MAX_TRANSIENT_ERRORS_PER_RUN + "); pausing batch drain.");
+                        break;
+                    }
+                }
+            }
+
+            if (stoppedEarly || transientErrorCount >= MAX_TRANSIENT_ERRORS_PER_RUN) {
+                break;
+            }
+            if (batch.size() < BATCH_SIZE) {
+                break;
+            }
+
+            BenchmarkResult last = batch.get(batch.size() - 1);
+            if (cursorId > 0L && last.getTimestamp() == cursorTimestamp && last.getId() == cursorId) {
+                break;
+            }
+            cursorTimestamp = last.getTimestamp();
+            cursorId = last.getId();
         }
 
         if (hasTransientError) {
             if (shouldRetryTransientFailure(attemptCount)) {
-                return Result.retry();
+                return SyncOutcome.RETRY;
             }
-            Log.w(TAG, "Reached max sync retry attempts (" + MAX_TRANSIENT_RETRY_ATTEMPTS + "); stopping retries.");
-            return Result.failure();
+            logWarn("Reached max sync retry attempts (" + MAX_TRANSIENT_RETRY_ATTEMPTS + "); stopping retries.");
+            return SyncOutcome.FAILURE;
         }
-        return Result.success();
+        if (stoppedEarly) {
+            return SyncOutcome.RETRY;
+        }
+        return SyncOutcome.SUCCESS;
     }
 
     @VisibleForTesting
@@ -116,24 +248,74 @@ public class SyncBenchmarksWorker extends Worker {
     }
 
     public static void enqueue(Context context) {
+        enqueueInternal(context, ExistingWorkPolicy.APPEND_OR_REPLACE);
+    }
+
+    public static void enqueueIfPending(Context context) {
+        if (context == null) {
+            return;
+        }
         try {
+            Context appContext = context.getApplicationContext();
+            if (PerformanceDatabaseHelper.getInstance(appContext).hasPendingSyncRuns()) {
+                enqueueInternal(appContext, ExistingWorkPolicy.KEEP);
+            }
+        } catch (Exception e) {
+            logError("Failed to check pending benchmark runs for sync", e);
+        }
+    }
+
+    private static void enqueueInternal(Context context, ExistingWorkPolicy policy) {
+        if (context == null) {
+            return;
+        }
+        try {
+            Context appContext = context.getApplicationContext();
             Constraints constraints = new Constraints.Builder()
                     .setRequiredNetworkType(NetworkType.CONNECTED)
                     .build();
 
             OneTimeWorkRequest request = new OneTimeWorkRequest.Builder(SyncBenchmarksWorker.class)
                     .setConstraints(constraints)
-                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
+                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, BACKOFF_DELAY_MINUTES, TimeUnit.MINUTES)
                     .build();
 
-            WorkManager.getInstance(context).enqueueUniqueWork(
+            WorkManager.getInstance(appContext).enqueueUniqueWork(
                     UNIQUE_WORK_NAME,
-                    ExistingWorkPolicy.APPEND_OR_REPLACE,
+                    policy,
                     request
             );
-            Log.d(TAG, "Enqueued SyncBenchmarksWorker for background upload");
+            logDebug("Enqueued SyncBenchmarksWorker for background upload (policy=" + policy + ")");
         } catch (Exception e) {
-            Log.e(TAG, "Failed to enqueue SyncBenchmarksWorker", e);
+            logError("Failed to enqueue SyncBenchmarksWorker", e);
+        }
+    }
+
+    private static void logDebug(String message) {
+        try {
+            Log.d(TAG, message);
+        } catch (RuntimeException ignored) {
+            // Ignored in local JVM unit tests where android.util.Log is not mocked
+        }
+    }
+
+    private static void logWarn(String message) {
+        try {
+            Log.w(TAG, message);
+        } catch (RuntimeException ignored) {
+            // Ignored in local JVM unit tests where android.util.Log is not mocked
+        }
+    }
+
+    private static void logError(String message, @Nullable Throwable error) {
+        try {
+            if (error != null) {
+                Log.e(TAG, message, error);
+            } else {
+                Log.e(TAG, message);
+            }
+        } catch (RuntimeException ignored) {
+            // Ignored in local JVM unit tests where android.util.Log is not mocked
         }
     }
 }

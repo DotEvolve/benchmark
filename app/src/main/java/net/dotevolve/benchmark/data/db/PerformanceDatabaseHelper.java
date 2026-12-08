@@ -297,21 +297,47 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
         }
     }
 
+    public boolean hasPendingSyncRuns() {
+        SQLiteDatabase db = this.getReadableDatabase();
+        String query = "SELECT 1 FROM " + TABLE_BENCHMARKS +
+                " WHERE " + COLUMN_SYNCED + " = 0 AND " + COLUMN_RUN_TYPE + " IN ('full', 'scheduled')" +
+                " LIMIT 1";
+        try (Cursor cursor = db.rawQuery(query, null)) {
+            return cursor.moveToFirst();
+        }
+    }
+
     public List<BenchmarkResult> getPendingSyncRuns(int limit) {
+        return getPendingSyncRunsBefore(limit, -1L, -1L);
+    }
+
+    public List<BenchmarkResult> getPendingSyncRunsBefore(int limit, long beforeTimestamp, long beforeId) {
         List<BenchmarkResult> results = new ArrayList<>();
         SQLiteDatabase db = this.getReadableDatabase();
         String limitClause = limit > 0 ? " LIMIT " + limit : "";
-        String query = "SELECT * FROM " + TABLE_BENCHMARKS +
-                      " WHERE " + COLUMN_SYNCED + " = 0 AND " + COLUMN_RUN_TYPE + " IN ('full', 'scheduled')" +
-                      " ORDER BY " + COLUMN_TIMESTAMP + " DESC" + limitClause;
-
-        Cursor cursor = db.rawQuery(query, null);
-        if (cursor.moveToFirst()) {
-            do {
-                results.add(createBenchmarkResultFromCursor(cursor));
-            } while (cursor.moveToNext());
+        StringBuilder query = new StringBuilder("SELECT * FROM ")
+                .append(TABLE_BENCHMARKS)
+                .append(" WHERE ").append(COLUMN_SYNCED).append(" = 0")
+                .append(" AND ").append(COLUMN_RUN_TYPE).append(" IN ('full', 'scheduled')");
+        String[] selectionArgs = null;
+        if (beforeId > 0L) {
+            query.append(" AND (").append(COLUMN_TIMESTAMP).append(" < ? OR (")
+                    .append(COLUMN_TIMESTAMP).append(" = ? AND ").append(COLUMN_ID).append(" < ?))");
+            selectionArgs = new String[]{
+                    String.valueOf(beforeTimestamp),
+                    String.valueOf(beforeTimestamp),
+                    String.valueOf(beforeId)
+            };
         }
-        cursor.close();
+        query.append(" ORDER BY ").append(COLUMN_TIMESTAMP).append(" DESC, ")
+                .append(COLUMN_ID).append(" DESC")
+                .append(limitClause);
+
+        try (Cursor cursor = db.rawQuery(query.toString(), selectionArgs)) {
+            while (cursor.moveToNext()) {
+                results.add(createBenchmarkResultFromCursor(cursor));
+            }
+        }
         return results;
     }
 
