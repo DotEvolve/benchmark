@@ -303,7 +303,7 @@ public class PerformanceDatabaseHelper extends SQLiteOpenHelper {
         String limitClause = limit > 0 ? " LIMIT " + limit : "";
         String query = "SELECT * FROM " + TABLE_BENCHMARKS +
                       " WHERE " + COLUMN_SYNCED + " = 0 AND " + COLUMN_RUN_TYPE + " IN ('full', 'scheduled')" +
-                      " ORDER BY " + COLUMN_TIMESTAMP + " ASC" + limitClause;
+                      " ORDER BY " + COLUMN_TIMESTAMP + " DESC" + limitClause;
 
         Cursor cursor = db.rawQuery(query, null);
         if (cursor.moveToFirst()) {

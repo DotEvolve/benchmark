@@ -5,6 +5,7 @@ import android.os.Build;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.VisibleForTesting;
 import androidx.work.BackoffPolicy;
 import androidx.work.Constraints;
 import androidx.work.ExistingWorkPolicy;
@@ -30,6 +31,12 @@ public class SyncBenchmarksWorker extends Worker {
     public static final String UNIQUE_WORK_NAME = "sync_benchmarks_work";
     private static final String TAG = "SyncBenchmarksWorker";
 
+    @VisibleForTesting
+    static final int MAX_401_RETRY_ATTEMPT = 2;
+
+    @VisibleForTesting
+    static final int MAX_TRANSIENT_RETRY_ATTEMPTS = 5;
+
     public SyncBenchmarksWorker(@NonNull Context context, @NonNull WorkerParameters params) {
         super(context, params);
     }
@@ -46,7 +53,8 @@ public class SyncBenchmarksWorker extends Worker {
             return Result.success();
         }
 
-        Log.d(TAG, "Attempting to sync " + pending.size() + " pending benchmark runs.");
+        int attemptCount = getRunAttemptCount();
+        Log.d(TAG, "Attempting to sync " + pending.size() + " pending benchmark runs (attempt=" + attemptCount + ").");
         BenchmarkApiClient client = new BenchmarkApiClient();
         boolean hasTransientError = false;
 
@@ -77,6 +85,10 @@ public class SyncBenchmarksWorker extends Worker {
             } else if (apiResult.status == BenchmarkApiClient.ApiResultStatus.PERMANENT_ERROR) {
                 dbHelper.markRunPermanentFailure(result.getId());
                 Log.e(TAG, "Permanent failure syncing run " + result.getId() + ": " + apiResult.errorMessage);
+            } else if (shouldMarkAuthErrorPermanent(apiResult.httpStatusCode, attemptCount)) {
+                dbHelper.markRunPermanentFailure(result.getId());
+                Log.e(TAG, "Persistent 401 App Check failure syncing run " + result.getId() +
+                        " after attempt " + attemptCount + "; marking permanent failure.");
             } else {
                 hasTransientError = true;
                 Log.w(TAG, "Transient failure syncing run " + result.getId() + ": " + apiResult.errorMessage);
@@ -84,9 +96,23 @@ public class SyncBenchmarksWorker extends Worker {
         }
 
         if (hasTransientError) {
-            return Result.retry();
+            if (shouldRetryTransientFailure(attemptCount)) {
+                return Result.retry();
+            }
+            Log.w(TAG, "Reached max sync retry attempts (" + MAX_TRANSIENT_RETRY_ATTEMPTS + "); stopping retries.");
+            return Result.failure();
         }
         return Result.success();
+    }
+
+    @VisibleForTesting
+    static boolean shouldMarkAuthErrorPermanent(int httpStatusCode, int runAttemptCount) {
+        return httpStatusCode == 401 && runAttemptCount >= MAX_401_RETRY_ATTEMPT;
+    }
+
+    @VisibleForTesting
+    static boolean shouldRetryTransientFailure(int runAttemptCount) {
+        return runAttemptCount < MAX_TRANSIENT_RETRY_ATTEMPTS;
     }
 
     public static void enqueue(Context context) {

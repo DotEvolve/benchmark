@@ -123,6 +123,7 @@ public class PerformanceMetrics {
     private String clientDeviceId;
     private volatile String lastClientRunId;
     private volatile String lastRemoteId;
+    private volatile boolean lastSavedLocally;
 
     // Performance scores
     private int overallScore;
@@ -612,7 +613,7 @@ public class PerformanceMetrics {
         }
 
         int effectiveCores = Math.max(1, Math.min(cpuCores, 8));
-        if (effectiveCores <= 1) {
+        if (effectiveCores == 1) {
             return applyExponentialSkew(0.5, SCORE_CURVE_K);
         }
 
@@ -914,6 +915,7 @@ public class PerformanceMetrics {
     public synchronized void resetRunIds() {
         this.lastClientRunId = null;
         this.lastRemoteId = null;
+        this.lastSavedLocally = false;
     }
 
     public synchronized String ensureClientRunId() {
@@ -990,14 +992,20 @@ public class PerformanceMetrics {
             AdvancedMetrics advancedMetrics = new AdvancedMetrics(context);
             int initialSynced = uploadRemote ? 0 : -2;
             localId = dbHelper.insertBenchmarkResult(this, advancedMetrics, clientRunId, getRunType(), initialSynced);
-            Log.d(TAG, "Benchmark results saved to local history with id: " + localId);
+            this.lastSavedLocally = (localId != -1);
+            if (localId != -1) {
+                Log.d(TAG, "Benchmark results saved to local history with id: " + localId);
+            } else {
+                Log.e(TAG, "insertBenchmarkResult returned -1; run was not saved to local history");
+            }
         } catch (Exception e) {
+            this.lastSavedLocally = false;
             Log.e(TAG, "Failed to save benchmark results to local history", e);
         }
 
-        // 2. Upload valid runs to Cloudflare API (or enqueue sync on failure)
+        // 2. Upload valid runs to Cloudflare API (or enqueue sync on failure if persisted locally)
         if (!uploadRemote) {
-            Log.d(TAG, "Auto-upload disabled for runType=" + getRunType() + "; saved locally only.");
+            Log.d(TAG, "Auto-upload disabled for runType=" + getRunType() + "; saved locally=" + lastSavedLocally);
             return;
         }
 
@@ -1015,13 +1023,19 @@ public class PerformanceMetrics {
                     PerformanceDatabaseHelper.getInstance(context).markRunPermanentFailure(localId);
                 }
                 Log.e(TAG, "Permanent error uploading benchmark: " + apiResult.errorMessage);
-            } else {
+            } else if (localId != -1) {
                 Log.w(TAG, "Transient error uploading benchmark (" + apiResult.errorMessage + "), enqueuing sync worker");
                 SyncBenchmarksWorker.enqueue(context);
+            } else {
+                Log.e(TAG, "Transient error uploading unpersisted benchmark (" + apiResult.errorMessage + "); cannot enqueue sync worker");
             }
         } catch (Exception e) {
-            Log.e(TAG, "Failed to upload benchmark directly, enqueuing sync worker", e);
-            SyncBenchmarksWorker.enqueue(context);
+            if (localId != -1) {
+                Log.e(TAG, "Failed to upload benchmark directly, enqueuing sync worker", e);
+                SyncBenchmarksWorker.enqueue(context);
+            } else {
+                Log.e(TAG, "Failed to upload unpersisted benchmark directly; cannot enqueue sync worker", e);
+            }
         }
     }
 
@@ -1102,6 +1116,7 @@ public class PerformanceMetrics {
     public void setClientDeviceId(String clientDeviceId) { this.clientDeviceId = clientDeviceId; }
     public String getClientRunId() { return lastClientRunId; }
     public String getRemoteId() { return lastRemoteId; }
+    public boolean isSavedLocally() { return lastSavedLocally; }
     public String getWebRunId() {
         return (lastRemoteId != null && !lastRemoteId.trim().isEmpty()) ? lastRemoteId : lastClientRunId;
     }

@@ -162,7 +162,8 @@ class MainActivity : ComponentActivity() {
                     val syncNote = when {
                         isUploadingRun -> "Uploading run to ${BuildConfig.BENCHMARK_API_BASE_URL.removePrefix("https://")}..."
                         metrics.remoteId != null -> "Your run is synced and ready to view online."
-                        else -> "Saved locally. It will sync automatically once online."
+                        metrics.isSavedLocally -> "Saved locally. It will sync automatically once online."
+                        else -> "Could not save locally or upload. Check device storage and network."
                     }
                     AlertDialog(
                         onDismissRequest = { showWebResultsPrompt = false },
