@@ -51,6 +51,12 @@ public class SyncBenchmarksWorker extends Worker {
     static final long BACKOFF_DELAY_MINUTES = 2L;
 
     @VisibleForTesting
+    static final long BASE_AUTH_COOLDOWN_MS = TimeUnit.HOURS.toMillis(6);
+
+    @VisibleForTesting
+    static final long MAX_AUTH_COOLDOWN_MS = TimeUnit.HOURS.toMillis(24);
+
+    @VisibleForTesting
     enum SyncOutcome {
         SUCCESS,
         RETRY,
@@ -64,6 +70,8 @@ public class SyncBenchmarksWorker extends Worker {
         void markRunSynced(long localId, String remoteId);
         void markRunPermanentFailure(long localId);
         int incrementAuthFailureCount(long localId);
+        void deferAuthRetry(long localId, long retryAfterTimestampMs);
+        void clearAuthRetryBackoff();
     }
 
     @VisibleForTesting
@@ -117,6 +125,16 @@ public class SyncBenchmarksWorker extends Worker {
             public int incrementAuthFailureCount(long localId) {
                 return dbHelper.incrementAuthFailureCount(localId);
             }
+
+            @Override
+            public void deferAuthRetry(long localId, long retryAfterTimestampMs) {
+                dbHelper.deferAuthRetry(localId, retryAfterTimestampMs);
+            }
+
+            @Override
+            public void clearAuthRetryBackoff() {
+                dbHelper.clearAuthRetryBackoff();
+            }
         };
 
         ResultEnricher enricher = (result, syncStore) -> {
@@ -158,9 +176,22 @@ public class SyncBenchmarksWorker extends Worker {
             int attemptCount,
             @Nullable StopSignal stopSignal
     ) {
+        return processPendingRuns(store, uploader, enricher, attemptCount, stopSignal, System.currentTimeMillis());
+    }
+
+    @VisibleForTesting
+    static SyncOutcome processPendingRuns(
+            @NonNull SyncStore store,
+            @NonNull SyncUploader uploader,
+            @Nullable ResultEnricher enricher,
+            int attemptCount,
+            @Nullable StopSignal stopSignal,
+            long nowMs
+    ) {
         long cursorTimestamp = -1L;
         long cursorId = -1L;
         boolean hasTransientError = false;
+        boolean anySucceeded = false;
         int transientErrorCount = 0;
         int authErrorCount = 0;
         boolean pausedOnErrorCap = false;
@@ -201,6 +232,7 @@ public class SyncBenchmarksWorker extends Worker {
                 BenchmarkApiClient.ApiResult apiResult = uploader.upload(result);
                 if (apiResult.status == BenchmarkApiClient.ApiResultStatus.SUCCESS) {
                     store.markRunSynced(result.getId(), apiResult.remoteId);
+                    anySucceeded = true;
                     logDebug("Successfully synced run " + result.getId() + " (remoteId=" + apiResult.remoteId + ")");
                 } else if (apiResult.status == BenchmarkApiClient.ApiResultStatus.PERMANENT_ERROR) {
                     store.markRunPermanentFailure(result.getId());
@@ -209,10 +241,13 @@ public class SyncBenchmarksWorker extends Worker {
                     int rowAuthFailures = store.incrementAuthFailureCount(result.getId());
                     result.setAuthFailureCount(rowAuthFailures);
                     authErrorCount++;
-                    if (shouldMarkAuthErrorPermanent(apiResult.httpStatusCode, rowAuthFailures)) {
-                        store.markRunPermanentFailure(result.getId());
-                        logError("Persistent 401 App Check failure syncing run " + result.getId() +
-                                " after " + rowAuthFailures + " auth attempts; marking permanent failure.", null);
+                    if (shouldDeferAuthError(apiResult.httpStatusCode, rowAuthFailures)) {
+                        long cooldownMs = computeAuthCooldownMs(rowAuthFailures);
+                        long retryAfterMs = nowMs + cooldownMs;
+                        store.deferAuthRetry(result.getId(), retryAfterMs);
+                        result.setAuthRetryAfter(retryAfterMs);
+                        logWarn("Deferring run " + result.getId() + " after " + rowAuthFailures +
+                                " HTTP 401 auth failures; cooldownMs=" + cooldownMs);
                     } else {
                         hasTransientError = true;
                         transientErrorCount++;
@@ -253,6 +288,10 @@ public class SyncBenchmarksWorker extends Worker {
             cursorId = last.getId();
         }
 
+        if (anySucceeded && authErrorCount > 0) {
+            store.clearAuthRetryBackoff();
+        }
+
         if (hasTransientError || pausedOnErrorCap) {
             if (shouldRetryTransientFailure(attemptCount)) {
                 return SyncOutcome.RETRY;
@@ -267,8 +306,18 @@ public class SyncBenchmarksWorker extends Worker {
     }
 
     @VisibleForTesting
-    static boolean shouldMarkAuthErrorPermanent(int httpStatusCode, int rowAuthFailureCount) {
+    static boolean shouldDeferAuthError(int httpStatusCode, int rowAuthFailureCount) {
         return httpStatusCode == 401 && rowAuthFailureCount >= MAX_401_RETRY_ATTEMPT;
+    }
+
+    @VisibleForTesting
+    static long computeAuthCooldownMs(int rowAuthFailureCount) {
+        if (rowAuthFailureCount < MAX_401_RETRY_ATTEMPT) {
+            return 0L;
+        }
+        int shift = Math.min(4, rowAuthFailureCount - MAX_401_RETRY_ATTEMPT);
+        long cooldownMs = BASE_AUTH_COOLDOWN_MS << shift;
+        return Math.min(MAX_AUTH_COOLDOWN_MS, cooldownMs);
     }
 
     @VisibleForTesting

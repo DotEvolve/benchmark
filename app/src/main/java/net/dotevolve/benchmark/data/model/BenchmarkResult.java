@@ -60,6 +60,7 @@ public class BenchmarkResult implements Serializable {
     private int synced = 0;
     private String remoteId;
     private int authFailureCount = 0;
+    private long authRetryAfter = 0L;
     
     // Constructors
     public BenchmarkResult() {}
@@ -270,6 +271,9 @@ public class BenchmarkResult implements Serializable {
 
     public int getAuthFailureCount() { return authFailureCount; }
     public void setAuthFailureCount(int authFailureCount) { this.authFailureCount = authFailureCount; }
+
+    public long getAuthRetryAfter() { return authRetryAfter; }
+    public void setAuthRetryAfter(long authRetryAfter) { this.authRetryAfter = authRetryAfter; }
     
     @NonNull
     @Override
