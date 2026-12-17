@@ -15,6 +15,7 @@ import androidx.work.Worker;
 import androidx.work.WorkerParameters;
 
 import net.dotevolve.benchmark.core.BenchmarkEngine;
+import net.dotevolve.benchmark.core.DeviceEnvironment;
 import net.dotevolve.benchmark.core.PerformanceMetrics;
 import net.dotevolve.benchmark.settings.BenchmarkSettings;
 
@@ -78,7 +79,8 @@ public class ScheduledBenchmarkWorker extends Worker {
                 return Result.retry();
             }
 
-            boolean uploadEnabled = BenchmarkSettings.isScheduleUploadEnabled(context);
+            boolean uploadEnabled = BenchmarkSettings.isScheduleUploadEnabled(context)
+                    && DeviceEnvironment.shouldAllowCloudUpload();
             metrics.saveToHistory(context, uploadEnabled);
 
             RunOutcome outcome = resolveSaveOutcome(

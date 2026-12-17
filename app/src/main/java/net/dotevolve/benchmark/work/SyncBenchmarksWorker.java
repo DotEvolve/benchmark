@@ -16,6 +16,7 @@ import androidx.work.WorkManager;
 import androidx.work.Worker;
 import androidx.work.WorkerParameters;
 
+import net.dotevolve.benchmark.core.DeviceEnvironment;
 import net.dotevolve.benchmark.core.DeviceIdentityProvider;
 import net.dotevolve.benchmark.data.db.PerformanceDatabaseHelper;
 import net.dotevolve.benchmark.data.model.BenchmarkResult;
@@ -96,6 +97,10 @@ public class SyncBenchmarksWorker extends Worker {
     @NonNull
     @Override
     public Result doWork() {
+        if (!DeviceEnvironment.shouldAllowCloudUpload()) {
+            logDebug("Skipping benchmark cloud sync on emulator in release build.");
+            return Result.success();
+        }
         Context context = getApplicationContext();
         PerformanceDatabaseHelper dbHelper = PerformanceDatabaseHelper.getInstance(context);
         BenchmarkApiClient client = new BenchmarkApiClient();
@@ -326,11 +331,15 @@ public class SyncBenchmarksWorker extends Worker {
     }
 
     public static void enqueue(Context context) {
+        if (!DeviceEnvironment.shouldAllowCloudUpload()) {
+            logDebug("Skipping SyncBenchmarksWorker enqueue on emulator in release build.");
+            return;
+        }
         enqueueInternal(context, ExistingWorkPolicy.APPEND_OR_REPLACE);
     }
 
     public static void enqueueIfPending(Context context) {
-        if (context == null) {
+        if (context == null || !DeviceEnvironment.shouldAllowCloudUpload()) {
             return;
         }
         try {
