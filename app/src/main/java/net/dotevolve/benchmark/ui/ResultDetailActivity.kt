@@ -5,6 +5,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -19,6 +22,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -75,11 +79,16 @@ fun ResultDetailScreen(result: BenchmarkResult?, onBackClick: () -> Unit) {
             )
         }
     ) { padding ->
+        val layoutDirection = LocalLayoutDirection.current
+        val startPadding = padding.calculateStartPadding(layoutDirection)
+        val endPadding = padding.calculateEndPadding(layoutDirection)
+        val bottomPadding = padding.calculateBottomPadding()
         val details = result?.let { generateDetails(it) } ?: "No result data available"
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding)
+                .padding(top = padding.calculateTopPadding())
+                .consumeWindowInsets(padding)
         ) {
             Text(
                 text = details,
@@ -87,7 +96,12 @@ fun ResultDetailScreen(result: BenchmarkResult?, onBackClick: () -> Unit) {
                     .weight(1f)
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
-                    .padding(16.dp),
+                    .padding(
+                        start = 16.dp + startPadding,
+                        end = 16.dp + endPadding,
+                        top = 16.dp,
+                        bottom = if (webRunId == null) 16.dp + bottomPadding else 16.dp
+                    ),
                 fontFamily = FontFamily.Monospace,
                 fontSize = 14.sp
             )
@@ -96,7 +110,12 @@ fun ResultDetailScreen(result: BenchmarkResult?, onBackClick: () -> Unit) {
                     onClick = { WebLinks.openUrl(context, WebLinks.buildRunUrl(webRunId)) },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                        .padding(
+                            start = 16.dp + startPadding,
+                            end = 16.dp + endPadding,
+                            top = 12.dp,
+                            bottom = 12.dp + bottomPadding
+                        )
                 ) {
                     Text("View on Web")
                 }
