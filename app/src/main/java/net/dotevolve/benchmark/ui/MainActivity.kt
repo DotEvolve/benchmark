@@ -72,6 +72,7 @@ import net.dotevolve.benchmark.BuildConfig
 import net.dotevolve.benchmark.R
 import net.dotevolve.benchmark.ads.GoogleMobileAdsConsentManager
 import net.dotevolve.benchmark.core.BenchmarkEngine
+import net.dotevolve.benchmark.core.DeviceEnvironment
 import net.dotevolve.benchmark.core.PerformanceMetrics
 import net.dotevolve.benchmark.settings.BenchmarkSettings
 import java.util.concurrent.ExecutorService
@@ -241,19 +242,20 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun onBenchmarkComplete(metrics: PerformanceMetrics) {
+                val allowCloudUpload = DeviceEnvironment.shouldAllowCloudUpload()
                 val runId = metrics.ensureClientRunId()
                 runOnUiThread {
                     isBenchmarkRunning = false
                     currentMetrics = metrics
                     benchmarkProgressText = metrics.formattedResults
                     benchmarkScoreText = metrics.overallScore.toString()
-                    lastRunWebId = runId
-                    isUploadingRun = true
-                    showWebResultsPrompt = true
+                    lastRunWebId = if (allowCloudUpload) runId else null
+                    isUploadingRun = allowCloudUpload
+                    showWebResultsPrompt = allowCloudUpload
                     showInterstitial()
                     backgroundExecutor.execute {
-                        metrics.saveToHistory(this@MainActivity)
-                        val resolvedId = metrics.webRunId ?: runId
+                        metrics.saveToHistory(this@MainActivity, allowCloudUpload)
+                        val resolvedId = if (allowCloudUpload) (metrics.webRunId ?: runId) else null
                         runOnUiThread {
                             if (currentMetrics === metrics) {
                                 lastRunWebId = resolvedId

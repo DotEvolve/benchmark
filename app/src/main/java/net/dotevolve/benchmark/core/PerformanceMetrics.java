@@ -980,6 +980,8 @@ public class PerformanceMetrics {
             return;
         }
 
+        boolean effectiveUploadRemote = uploadRemote && DeviceEnvironment.shouldAllowCloudUpload();
+
         long localId = -1;
         String clientRunId = ensureClientRunId();
         if (clientDeviceId == null && context != null) {
@@ -990,7 +992,7 @@ public class PerformanceMetrics {
         try {
             PerformanceDatabaseHelper dbHelper = PerformanceDatabaseHelper.getInstance(context);
             AdvancedMetrics advancedMetrics = new AdvancedMetrics(context);
-            int initialSynced = uploadRemote ? 0 : -2;
+            int initialSynced = effectiveUploadRemote ? 0 : -2;
             localId = dbHelper.insertBenchmarkResult(this, advancedMetrics, clientRunId, getRunType(), initialSynced);
             this.lastSavedLocally = (localId != -1);
             if (localId != -1) {
@@ -1004,8 +1006,8 @@ public class PerformanceMetrics {
         }
 
         // 2. Upload valid runs to Cloudflare API (or enqueue sync on failure if persisted locally)
-        if (!uploadRemote) {
-            Log.d(TAG, "Auto-upload disabled for runType=" + getRunType() + "; saved locally=" + lastSavedLocally);
+        if (!effectiveUploadRemote) {
+            Log.d(TAG, "Cloud upload skipped (uploadRemote=" + uploadRemote + ", runType=" + getRunType() + "); saved locally=" + lastSavedLocally);
             return;
         }
 
