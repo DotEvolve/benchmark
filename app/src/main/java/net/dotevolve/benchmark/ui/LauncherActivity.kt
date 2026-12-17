@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.os.Bundle
 import android.util.Log
 import android.view.View
+import android.view.ViewGroup
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -17,7 +18,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -26,6 +29,9 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.updateLayoutParams
 import com.google.android.material.snackbar.Snackbar
 import com.google.android.play.core.appupdate.AppUpdateManager
 import com.google.android.play.core.appupdate.AppUpdateManagerFactory
@@ -39,6 +45,7 @@ import com.google.firebase.analytics.FirebaseAnalytics
 import com.google.firebase.appcheck.FirebaseAppCheck
 import com.google.firebase.appcheck.playintegrity.PlayIntegrityAppCheckProviderFactory
 import net.dotevolve.benchmark.R
+import net.dotevolve.benchmark.settings.BenchmarkSettings
 
 class LauncherActivity : ComponentActivity() {
 
@@ -76,8 +83,11 @@ class LauncherActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        val isDarkMode = BenchmarkSettings.isDarkThemeEffective(this)
         setContent {
-            LauncherScreen()
+            BenchmarkTheme(darkTheme = isDarkMode) {
+                LauncherScreen()
+            }
         }
 
         appUpdateManager = AppUpdateManagerFactory.create(this)
@@ -147,14 +157,32 @@ class LauncherActivity : ComponentActivity() {
 
     private fun popupSnackbarForCompleteUpdate() {
         val rootView = findViewById<View>(android.R.id.content)
-        Snackbar.make(
+        val snackbar = Snackbar.make(
             rootView,
             "An update has just been downloaded.",
             Snackbar.LENGTH_INDEFINITE
         ).apply {
             setAction("RESTART") { appUpdateManager.completeUpdate() }
-            show()
         }
+        val snackbarView = snackbar.view
+        val initialMargins = (snackbarView.layoutParams as? ViewGroup.MarginLayoutParams)?.let {
+            intArrayOf(it.leftMargin, it.bottomMargin, it.rightMargin)
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(snackbarView) { view, windowInsets ->
+            val insets = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            if (initialMargins != null) {
+                view.updateLayoutParams<ViewGroup.MarginLayoutParams> {
+                    leftMargin = initialMargins[0] + insets.left
+                    bottomMargin = initialMargins[1] + insets.bottom
+                    rightMargin = initialMargins[2] + insets.right
+                }
+            }
+            windowInsets
+        }
+        snackbar.show()
+        ViewCompat.requestApplyInsets(snackbarView)
     }
 
     private fun navigateToMainActivity() {
@@ -206,21 +234,27 @@ class LauncherActivity : ComponentActivity() {
 
 @Composable
 fun LauncherScreen() {
-    Box(
-        modifier = Modifier.fillMaxSize(),
-        contentAlignment = Alignment.Center
-    ) {
-        Image(
-            painter = painterResource(id = R.drawable.cropped_circle_image),
-            contentDescription = "logo",
-            modifier = Modifier.size(480.dp),
-            contentScale = ContentScale.Crop
-        )
+    Surface(modifier = Modifier.fillMaxSize()) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .safeDrawingPadding(),
+            contentAlignment = Alignment.Center
+        ) {
+            Image(
+                painter = painterResource(id = R.drawable.cropped_circle_image),
+                contentDescription = "logo",
+                modifier = Modifier.sizeIn(maxWidth = 480.dp, maxHeight = 480.dp),
+                contentScale = ContentScale.Crop
+            )
+        }
     }
 }
 
 @Preview(showBackground = true)
 @Composable
 fun DefaultPreview() {
-    LauncherScreen()
+    BenchmarkTheme {
+        LauncherScreen()
+    }
 }
