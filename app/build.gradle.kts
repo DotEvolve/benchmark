@@ -24,8 +24,8 @@ android {
         applicationId = "net.dotevolve.benchmark"
         minSdk = 24
         targetSdk = 37
-        versionCode = 28
-        versionName = "28"
+        versionCode = 29
+        versionName = "29"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         
