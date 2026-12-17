@@ -52,6 +52,14 @@ android {
         ?: properties.getProperty("benchmark.apiBaseUrl")
         ?: defaultDebugApiBaseUrl
 
+    fun escapeForBuildConfig(value: String): String =
+        value.replace("\\", "\\\\").replace("\"", "\\\"")
+
+    val deviceIdSalt = (System.getenv("DEVICE_ID_SALT")
+        ?: properties.getProperty("benchmark.deviceIdSalt")
+        ?: "").trim()
+    val escapedDeviceIdSalt = escapeForBuildConfig(deviceIdSalt)
+
     buildTypes {
         release {
             versionNameSuffix = "-RELEASE"
@@ -63,6 +71,7 @@ android {
             isShrinkResources = true
 
             buildConfigField("String", "BENCHMARK_API_BASE_URL", "\"$apiBaseUrlRelease\"")
+            buildConfigField("String", "DEVICE_ID_SALT", "\"$escapedDeviceIdSalt\"")
 
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -80,6 +89,7 @@ android {
             enableAndroidTestCoverage = true
 
             buildConfigField("String", "BENCHMARK_API_BASE_URL", "\"$apiBaseUrlDebug\"")
+            buildConfigField("String", "DEVICE_ID_SALT", "\"$escapedDeviceIdSalt\"")
 
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
